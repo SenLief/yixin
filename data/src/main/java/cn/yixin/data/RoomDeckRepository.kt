@@ -59,10 +59,16 @@ class RoomDeckRepository internal constructor(
         if (previous == next) next else commit(previous) { next to next }
     }
 
-    suspend fun addTask(id: String, draft: Draft, at: Long, scope: String?): Unit = syncChange { deck ->
-        val next = deck.add(id, draft, at)
-        if (scope != null) putBinding(CalDavBinding(id, scope, id))
-        next to Unit
+    suspend fun addTask(id: String, draft: Draft, at: Long, scope: String?) {
+        if (scope == null) {
+            change { it.add(id, draft, at) }
+            return
+        }
+        syncChange { deck ->
+            val next = deck.add(id, draft, at)
+            putBinding(CalDavBinding(id, scope, id))
+            next to Unit
+        }
     }
 
     suspend fun deleteTask(id: String): Unit = syncChange { deck ->
@@ -137,8 +143,8 @@ private suspend fun DeckDao.persist(previous: DeckState?, next: DeckState) {
         val oldRows = previous?.categories.orEmpty().mapIndexed { index, item -> item.toRow(index) }
         val newRows = next.categories.mapIndexed { index, item -> item.toRow(index) }
         val rows = rowChanges(oldRows, newRows, CategoryRow::id) { it }
-        val changes = rows.inserts + rows.updates
-        if (changes.isNotEmpty()) putCategories(changes)
+        if (rows.inserts.isNotEmpty()) insertCategories(rows.inserts)
+        if (rows.updates.isNotEmpty()) updateCategories(rows.updates)
         rows.removedIds
     } else emptySet()
     val removedTasks = if (previous?.tasks !== next.tasks) {
@@ -148,19 +154,17 @@ private suspend fun DeckDao.persist(previous: DeckState?, next: DeckState) {
         rows.removedIds
     } else emptySet()
     if (previous?.manualOrder != next.manualOrder) {
-        val oldPositions = previous?.manualOrder.orEmpty().withIndex().associate { it.value to it.index }
-        val newOrder = next.manualOrder.mapIndexedNotNull { index, id ->
-            OrderRow(id, index).takeIf { oldPositions[id] != index }
-        }
-        if (newOrder.isNotEmpty()) putOrder(newOrder)
+        val oldRows = previous?.manualOrder.orEmpty().mapIndexed { index, id -> OrderRow(id, index) }
+        val newRows = next.manualOrder.mapIndexed { index, id -> OrderRow(id, index) }
+        val rows = rowChanges(oldRows, newRows, OrderRow::taskId) { it }
+        if (rows.inserts.isNotEmpty()) insertOrder(rows.inserts)
+        if (rows.updates.isNotEmpty()) updateOrder(rows.updates)
+        for (ids in rows.removedIds.chunked(SQLITE_BATCH_SIZE)) removeOrder(ids)
     }
     if (previous?.progress !== next.progress) {
         persistProgress(previous?.progress.orEmpty(), next.progress)
     }
-    for (ids in removedTasks.chunked(SQLITE_BATCH_SIZE)) {
-        removeOrder(ids)
-        removeTasks(ids)
-    }
+    for (ids in removedTasks.chunked(SQLITE_BATCH_SIZE)) removeTasks(ids)
     for (ids in removedCategories.chunked(SQLITE_BATCH_SIZE)) removeCategories(ids)
     val device = next.toDevice()
     if (previous == null) insertDevice(device)

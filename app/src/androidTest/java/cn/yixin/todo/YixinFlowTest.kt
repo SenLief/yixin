@@ -406,6 +406,61 @@ class YixinFlowTest {
         assertEquals(secondId, model.state.value?.currentId)
     }
 
+    @Test fun holdingTheCardDuringItsReturnStillAllowsTheNextSwipe() {
+        await("卡片叠")
+        val model = model()
+        val repo = (ui.activity.application as YixinApplication).repository
+        val previous = checkNotNull(model.state.value)
+        val firstId = UUID.randomUUID().toString()
+        val secondId = UUID.randomUUID().toString()
+        val first = "回弹手势第一张"
+        val second = "回弹手势第二张"
+        runBlocking {
+            repo.change {
+                val deck = it.add(firstId, Draft(first), 1).add(secondId, Draft(second), 2)
+                deck.copy(
+                    currentId = firstId, pinnedId = null,
+                    manualOrder = listOf(firstId, secondId) + it.manualOrder,
+                    preferences = deck.preferences.copy(sortMode = Sort.manual, homeView = HomeView.cards, reduceMotion = false),
+                )
+            }
+        }
+        try {
+            await(first)
+            val card = ui.onNodeWithTag("deck-gesture-area").performScrollTo()
+            val title = ui.onNodeWithText(first, useUnmergedTree = true)
+            val restingLeft = title.fetchSemanticsNode().boundsInRoot.left
+            ui.mainClock.autoAdvance = false
+            try {
+                card.performTouchInput {
+                    down(center)
+                    moveTo(center - Offset(width * 0.12f, 0f), delayMillis = 64)
+                    up()
+                }
+                ui.mainClock.advanceTimeBy(48)
+                assertTrue("The first card should still be returning", title.fetchSemanticsNode().boundsInRoot.left < restingLeft)
+                card.performTouchInput { down(center) }
+                ui.mainClock.advanceTimeBy(600)
+                card.performTouchInput {
+                    moveTo(center - Offset(width * 0.30f, 0f), delayMillis = 600)
+                    up()
+                }
+            } finally {
+                ui.mainClock.autoAdvance = true
+            }
+            ui.waitUntil(8_000) { model.state.value?.currentId == secondId }
+            await(second)
+        } finally {
+            runBlocking {
+                repo.deleteTask(firstId)
+                repo.deleteTask(secondId)
+                repo.change {
+                    it.copy(currentId = previous.currentId, pinnedId = previous.pinnedId, preferences = previous.preferences)
+                }
+            }
+        }
+    }
+
     @Test fun todayOrderSwipesBetweenTodaysCardsAndDefaultsNewTasksToToday() {
         val model = model()
         await("卡片叠")
@@ -451,7 +506,7 @@ class YixinFlowTest {
             await(first)
 
             openNewTask()
-            ui.onNodeWithText(today.toString(), useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            awaitEditorDate(today)
             ui.onNodeWithContentDescription("这一件，想做什么？").performTextInput(newTitle)
             submitNew()
             assertEquals(today.toString(), model.state.value?.tasks?.single { it.title == newTitle }?.dueDate)
@@ -579,7 +634,7 @@ class YixinFlowTest {
         await("这一天，留有余地。")
         ui.onAllNodesWithText("新安排")[0].performScrollTo().performClick()
         ui.waitUntil(8_000) { (model.screens.value.last() as? Screen.Editor)?.defaultDueDate == next.toString() }
-        ui.onNodeWithText(next.toString(), useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        awaitEditorDate(next)
         ui.onNodeWithContentDescription("关闭").performClick()
         awaitHome()
         assertEquals(HomeView.calendar, model.state.value?.preferences?.homeView)
@@ -598,6 +653,13 @@ class YixinFlowTest {
     private fun openNewTask() {
         await("新安排")
         ui.onNodeWithText("新安排").performScrollTo().performClick()
+    }
+
+    private fun awaitEditorDate(date: LocalDate) {
+        val field = ui.onNodeWithText(date.toString(), useUnmergedTree = true)
+        ui.waitUntil(8_000) {
+            runCatching { field.performScrollTo().assertIsDisplayed() }.isSuccess
+        }
     }
 
     private fun submitNew() {

@@ -48,6 +48,8 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sign
 import kotlin.math.sin
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private enum class CardAxis { Horizontal, Vertical }
@@ -108,6 +110,7 @@ private fun CardDeckStage(
     var threshold by remember { mutableFloatStateOf(1f) }
     var exitProgress by remember { mutableFloatStateOf(0f) }
     var settling by remember { mutableStateOf(false) }
+    var returnAnimation by remember { mutableStateOf<Job?>(null) }
     val previewIndex by remember(position, tasks.size, reduceMotion, canNavigate) {
         derivedStateOf(structuralEqualityPolicy()) {
             if (!reduceMotion && canNavigate && axis == CardAxis.Horizontal && distance != 0f) {
@@ -143,19 +146,39 @@ private fun CardDeckStage(
         }
     }
 
-    suspend fun returnToCenter() {
-        if (!reduceMotion) {
+    fun resetDrag() {
+        returnAnimation = null
+        axis = null
+        distance = 0f
+        exitProgress = 0f
+        settling = false
+    }
+
+    fun returnToCenter(interruptible: Boolean = true) {
+        if (reduceMotion) {
+            resetDrag()
+            return
+        }
+        val animation = scope.launch(start = CoroutineStart.LAZY) {
             val startDistance = distance
             val startExit = exitProgress
             animate(0f, 1f, animationSpec = tween(270, easing = returnEasing)) { fraction, _ ->
                 distance = startDistance * (1f - fraction)
                 exitProgress = startExit * (1f - fraction)
             }
+            resetDrag()
         }
-        axis = null
-        distance = 0f
-        exitProgress = 0f
-        settling = false
+        if (interruptible) returnAnimation = animation
+        animation.start()
+    }
+
+    fun beginGesture(at: Offset): Boolean {
+        if (!hitAreas.canDrag(at)) return false
+        if (!settling) return true
+        val animation = returnAnimation ?: return false
+        animation.cancel()
+        resetDrag()
+        return true
     }
 
     fun release(gestureAxis: CardAxis, displacement: Float, cancelled: Boolean) {
@@ -173,14 +196,15 @@ private fun CardDeckStage(
                     }
                 }
                 model.navigateFrom(task.id, direction) { switched ->
-                    if (!switched) scope.launch { returnToCenter() }
+                    if (!switched) returnToCenter()
                 }
             }
         } else {
-            if (gestureAxis == CardAxis.Vertical && passed) {
+            val performAction = gestureAxis == CardAxis.Vertical && passed
+            if (performAction) {
                 if (displacement < 0f) model.complete(task.id) else model.focus(task.id)
             }
-            scope.launch { returnToCenter() }
+            returnToCenter(interruptible = !performAction)
         }
     }
 
@@ -196,7 +220,7 @@ private fun CardDeckStage(
                 .onGloballyPositioned { hitAreas.origin = it.positionInRoot() }
                 .pointerInput(canNavigate, reduceMotion, minHorizontal, minVertical, downLimit) {
                     detectCardDrag(
-                        canStart = { !settling && hitAreas.canDrag(it) },
+                        canStart = ::beginGesture,
                         onDrag = { locked, displacement, viewport ->
                             axis = locked
                             distance = displacement

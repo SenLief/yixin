@@ -145,10 +145,12 @@ internal interface DeckDao {
 
     @Insert suspend fun insertDevice(device: DeviceRow)
     @Update suspend fun updateDevice(device: DeviceRow)
-    @Upsert suspend fun putCategories(categories: List<CategoryRow>)
+    @Insert suspend fun insertCategories(categories: List<CategoryRow>)
+    @Update suspend fun updateCategories(categories: List<CategoryRow>)
     @Insert suspend fun insertTasks(tasks: List<TaskRow>)
     @Update suspend fun updateTasks(tasks: List<TaskRow>)
-    @Upsert suspend fun putOrder(order: List<OrderRow>)
+    @Insert suspend fun insertOrder(order: List<OrderRow>)
+    @Update suspend fun updateOrder(order: List<OrderRow>)
     @Insert suspend fun insertProgress(progress: List<ProgressRow>)
     @Update suspend fun updateProgress(progress: List<ProgressRow>)
 

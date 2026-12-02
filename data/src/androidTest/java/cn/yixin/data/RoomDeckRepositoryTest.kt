@@ -86,7 +86,10 @@ class RoomDeckRepositoryTest {
             RoomDeckRepository(database) { "dataset" }.use { repository ->
                 repository.open()
                 val initial = FocusProgress("a", FocusMode.countup, 1_500_000)
-                repository.change { it.add("a", Draft("任务"), 1).add("b", Draft("另一件"), 2).saveProgress(initial) }
+                val category = Category("category-sql-test", "分类", TagColor.blue)
+                repository.change {
+                    it.addCategory(category).add("a", Draft("任务"), 1).add("b", Draft("另一件"), 2).saveProgress(initial)
+                }
 
                 statements.clear()
                 repository.open()
@@ -110,12 +113,26 @@ class RoomDeckRepositoryTest {
                 statements.clear()
                 repository.change { it.saveProgress(checkpoint) }
                 assertTrue(statements.isEmpty())
+
+                repository.change { it.copy(categories = it.categories.map { row ->
+                    if (row.id == category.id) row.copy(name = "新名称") else row
+                }) }
+                val categoryWrite = dataWrites(statements).single()
+                assertTrue(categoryWrite.startsWith("UPDATE ") && "categories" in categoryWrite)
+
+                statements.clear()
+                repository.change { it.copy(manualOrder = listOf("b", "a")) }
+                val orderWrites = dataWrites(statements)
+                assertEquals(2, orderWrites.size)
+                assertTrue(orderWrites.all { it.startsWith("UPDATE ") && "manual_order" in it })
             }
             RoomDeckRepository(context, name) { "new-id" }.use { reopened ->
                 reopened.open()
                 assertEquals("b", reopened.state.value?.currentId)
                 assertEquals("已编辑", reopened.state.value?.task("b")?.title)
                 assertEquals(4_000L, reopened.state.value?.progress?.single()?.elapsedMs)
+                assertEquals("新名称", reopened.state.value?.activeCategory("category-sql-test")?.name)
+                assertEquals(listOf("b", "a"), reopened.state.value?.manualOrder)
             }
         } finally {
             context.deleteDatabase(name)

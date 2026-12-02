@@ -192,6 +192,12 @@ class CalDavSyncTest {
                 sync.run()
                 assertEquals("增量检查期间新建", server.fields("new").title)
                 assertTrue(server.resources.getValue("new.ics").second.contains("DUE;VALUE=DATE:20261203"))
+
+                val metadata = repo.syncSnapshot("scope").metadata
+                repo.addTask("offline", Draft("仅存本机"), at, null)
+                statements.clear()
+                assertTrue(repo.syncSnapshot("scope").metadata === metadata)
+                assertTrue(statements.isEmpty())
             }
         } finally {
             context.deleteDatabase(name)
