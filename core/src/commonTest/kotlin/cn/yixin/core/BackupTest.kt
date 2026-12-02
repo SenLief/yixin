@@ -45,7 +45,7 @@ class BackupTest {
     @Test fun mergeRequiresExplicitConflictChoiceAndPreservesCategoryDeletion() {
         val local = triple().deleteCategory("work").saveProgress(FocusProgress("a", FocusMode.countup, 1_500_000, 900))
         val remote = triple().edit("a", Draft("有改动", category = "work"), 400)
-            .add("d", Draft("只在备份"), 401).move("d", -1)
+            .add("d", Draft("只在备份"), 401).copy(manualOrder = listOf("a", "b", "d", "c"))
             .saveProgress(FocusProgress("a", FocusMode.countup, 1_500_000, 950))
             .copy(preferences = Preferences(theme = Mood.night), shuffleSeed = 99)
         val backup = decodeBackup(encodeBackup(remote))

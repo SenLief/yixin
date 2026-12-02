@@ -18,11 +18,9 @@ import cn.yixin.core.HomeView
 import cn.yixin.core.ImportOptions
 import cn.yixin.core.ImportPreview
 import cn.yixin.core.Preferences
-import cn.yixin.core.Repository
 import cn.yixin.core.Ritual
 import cn.yixin.core.RunningFocus
 import cn.yixin.core.Sort
-import cn.yixin.core.add
 import cn.yixin.core.addCategory
 import cn.yixin.core.cardsFor
 import cn.yixin.core.complete
@@ -34,7 +32,6 @@ import cn.yixin.core.edit
 import cn.yixin.core.encodeBackup
 import cn.yixin.core.maxBackupBytes
 import cn.yixin.core.merge
-import cn.yixin.core.move
 import cn.yixin.core.navigate
 import cn.yixin.core.newProgress
 import cn.yixin.core.preview
@@ -42,6 +39,8 @@ import cn.yixin.core.restore
 import cn.yixin.core.saveProgress
 import cn.yixin.core.select
 import cn.yixin.core.togglePin
+import cn.yixin.data.CalDavCollection
+import cn.yixin.data.CalDavConflict
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalDate
@@ -49,6 +48,7 @@ import java.util.UUID
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,6 +65,7 @@ sealed interface Screen {
     data object Archive : Screen
     data object Categories : Screen
     data object Backups : Screen
+    data object CalDav : Screen
     data class Detail(val id: String) : Screen
     data class Editor(val id: String?, val defaultDueDate: String? = null) : Screen
     data class Draw(val ids: List<String>, val deal: Long) : Screen
@@ -80,7 +81,9 @@ sealed interface Feedback {
 
 class YixinViewModel(app: Application) : AndroidViewModel(app) {
     private val application = app as YixinApplication
-    private val repo: Repository = application.repository
+    private val repo = application.repository
+    private val calDav = application.calDav
+    val syncStatus = calDav.state
     val state = repo.state
     private val pages = MutableStateFlow<List<Screen>>(listOf(Screen.Home))
     val screens = pages.asStateFlow()
@@ -96,6 +99,9 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
     val feedback = events.receiveAsFlow()
     private val actions = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private var foreground = false
+    private var foregroundSync: Job? = null
+    private var editorBaseline: Draft? = null
+    private val syncRequests = Channel<Unit>(Channel.CONFLATED)
     private var deal = 0L
 
     init {
@@ -108,6 +114,33 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
                     throw error
                 } catch (error: Exception) {
                     message(if (error is IllegalArgumentException) error.message ?: "输入无效。" else "操作失败，请重试。")
+                }
+            }
+        }
+        viewModelScope.launch {
+            for (ignored in syncRequests) {
+                delay(1_200)
+                refreshCalDavInForeground()
+            }
+        }
+        viewModelScope.launch {
+            state.collect { deck ->
+                if (deck != null) {
+                    val taskId = when (val top = pages.value.last()) {
+                        is Screen.Detail -> top.id
+                        is Screen.Editor -> top.id
+                        is Screen.Focus -> top.id
+                        else -> null
+                    }
+                    if (taskId != null && deck.task(taskId) == null) {
+                        if (active.value?.base?.taskId == taskId) active.value = null
+                        pop()
+                    } else if (deck.task(taskId)?.completedAt != null &&
+                        (pages.value.last() is Screen.Focus || pages.value.last() is Screen.Detail)
+                    ) {
+                        active.value = null
+                        pop()
+                    }
                 }
             }
         }
@@ -128,6 +161,8 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
         try {
             bootError.value = null
             repo.open()
+            calDav.open()
+            if (foreground) syncRequests.trySend(Unit)
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -138,12 +173,44 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshToday() { localDate.value = LocalDate.now().toString() }
 
     fun foreground() {
-        foreground = true
         refreshToday()
+        if (foreground) return
+        foreground = true
+        foregroundSync = viewModelScope.launch {
+            while (true) {
+                refreshCalDavInForeground()
+                delay(45_000)
+            }
+        }
+    }
+
+    private suspend fun refreshCalDavInForeground() {
+        val top = pages.value.last()
+        if (foreground && top !is Screen.Editor && top != Screen.CalDav) calDav.refresh()
+    }
+
+    fun discoverCalDav(url: String, username: String, secret: String) {
+        viewModelScope.launch { calDav.discover(url, username, secret) }
+    }
+
+    fun connectCalDav(collection: CalDavCollection) {
+        viewModelScope.launch { calDav.connect(collection) }
+    }
+
+    fun cancelCalDavDiscovery() { viewModelScope.launch { calDav.cancelDiscovery() } }
+
+    fun disconnectCalDav() { viewModelScope.launch { calDav.disconnect() } }
+
+    fun refreshCalDav() { viewModelScope.launch { calDav.refresh(manual = true) } }
+
+    fun resolveCalDav(conflict: CalDavConflict, useLocal: Boolean) {
+        viewModelScope.launch { calDav.resolve(conflict, useLocal) }
     }
 
     fun background() {
         foreground = false
+        foregroundSync?.cancel()
+        foregroundSync = null
         val now = SystemClock.elapsedRealtime()
         if (pages.value.last() is Screen.Focus) pages.value = listOf(Screen.Home)
         dispatch { pause(now) }
@@ -156,6 +223,9 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(screen: Screen) = dispatch {
+        if (screen is Screen.Editor) {
+            editorBaseline = screen.id?.let { id -> current().task(id)?.draft() ?: return@dispatch }
+        }
         if (screen is Screen.Editor && pages.value.last() is Screen.Detail) replaceTop(screen)
         else push(screen)
     }
@@ -197,19 +267,50 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
             onSettled(switched)
         }
     }
-    fun move(id: String, direction: Int) = change { it.move(id, direction) }
+
+    fun addToToday(id: String) = dispatch {
+        refreshToday()
+        val date = today.value
+        val now = System.currentTimeMillis()
+        val updated = repo.change { deck ->
+            val task = deck.task(id)
+            if (task == null || task.completedAt != null || task.dueDate == date) deck
+            else deck.copy(tasks = deck.tasks.map {
+                if (it.id == id) it.copy(dueDate = date, updatedAt = now) else it
+            })
+        }
+        if (updated.task(id)?.let { it.completedAt == null && it.dueDate == date } == true) {
+            syncRequests.trySend(Unit)
+            message("已添加到今天")
+        }
+    }
     fun pin(id: String) = dispatch {
         val before = current().pinnedId
         val after = repo.change { it.togglePin(id) }.pinnedId
         if (before != after) message(if (after == null) "已松开，可以切换了" else "已钉住，安心做完这一件")
     }
 
+    fun initialDraft(editor: Screen.Editor): Draft? = editorBaseline.takeIf { pages.value.last() == editor }
+
     fun save(editor: Screen.Editor, draft: Draft) = dispatch {
         if (pages.value.last() != editor) return@dispatch
         val at = System.currentTimeMillis()
         val id = editor.id
-        repo.change { if (id == null) it.add(uniqueId(), draft, at) else it.edit(id, draft, at) }
+        if (id == null) repo.addTask(uniqueId(), draft, at, calDav.scope)
+        else repo.change { deck ->
+            val latest = deck.task(id)?.draft() ?: return@change deck
+            val baseline = initialDraft(editor) ?: latest
+            deck.edit(id, Draft(
+                draft.title.takeUnless { it == baseline.title } ?: latest.title,
+                draft.note.takeUnless { it == baseline.note } ?: latest.note,
+                if (draft.dueDate == baseline.dueDate) latest.dueDate else draft.dueDate,
+                if (draft.estimatedMinutes == baseline.estimatedMinutes) latest.estimatedMinutes else draft.estimatedMinutes,
+                draft.energy.takeUnless { it == baseline.energy } ?: latest.energy,
+                if (draft.category == baseline.category) latest.category else draft.category,
+            ), at)
+        }
         pop()
+        syncRequests.trySend(Unit)
         message(if (id == null) "新的一件已放入卡片叠" else "这张卡片已更新")
     }
 
@@ -223,9 +324,20 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
             (it is Screen.Focus && it.id == id) || (it is Screen.Detail && it.id == id)
         }
         events.trySend(Feedback.Completed(Completion(id, at), before.preferences.ritual))
+        syncRequests.trySend(Unit)
     }
 
-    fun restore(id: String, undo: Completion? = null) = change { it.restore(id, System.currentTimeMillis(), undo) }
+    fun restore(id: String, undo: Completion? = null) = dispatch {
+        repo.change { it.restore(id, System.currentTimeMillis(), undo) }
+        syncRequests.trySend(Unit)
+    }
+
+    fun deleteTask(id: String) = dispatch {
+        repo.deleteTask(id)
+        if (pages.value.last() == Screen.Detail(id)) pop()
+        syncRequests.trySend(Unit)
+        message("任务已删除")
+    }
 
     fun preferences(transform: (Preferences) -> Preferences) = change { deck ->
         val preferences = transform(deck.preferences)

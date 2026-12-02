@@ -4,9 +4,10 @@ plugins {
     kotlin("plugin.compose")
 }
 
-val baseVersionName = "0.0.2-beta.1"
-val ciBuildNumber = providers.gradleProperty("ciBuildNumber").map(String::toInt).orNull
-val isCiBetaBuild = providers.gradleProperty("ciBetaBuild").map(String::toBoolean).getOrElse(false)
+val appVersion = "0.0.2"
+providers.gradleProperty("releaseTag").orNull?.let { tag ->
+    require(tag == "v$appVersion") { "Release tag must be v$appVersion, got $tag." }
+}
 
 android {
     namespace = "cn.yixin.todo"
@@ -15,8 +16,8 @@ android {
         applicationId = "cn.yixin.todo"
         minSdk = 26
         targetSdk = 35
-        versionCode = ciBuildNumber?.let { 1000 + it } ?: 4
-        versionName = if (isCiBetaBuild && ciBuildNumber != null) "$baseVersionName-build.$ciBuildNumber" else baseVersionName
+        versionCode = 1006
+        versionName = appVersion
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }

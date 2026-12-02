@@ -10,13 +10,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 
-internal enum class Glyph { Brand, Stack, Draw, Palette, Sliders, Edit, Expand, Clock, Play, Archive, Calendar, Pin, PinOff, Close, Up }
+internal enum class Glyph { Brand, Stack, Draw, Palette, Sliders, Edit, Expand, Clock, Play, Archive, Calendar, Pin, PinOff, Close, Up, Sun, SunFilled }
 
 @Composable
 internal fun HomeGlyph(glyph: Glyph, color: Color, modifier: Modifier, description: String? = null) {
@@ -109,6 +110,13 @@ internal fun HomeGlyph(glyph: Glyph, color: Color, modifier: Modifier, descripti
                         moveTo(8f, 6.5f)
                         lineTo(17.5f, 6.5f)
                         lineTo(17.5f, 16f)
+                    }
+                }
+                Glyph.Sun, Glyph.SunFilled -> {
+                    val center = Offset(12f, 12f)
+                    drawCircle(color, 4.25f, center, style = if (glyph == Glyph.SunFilled) Fill else stroke)
+                    repeat(8) { ray ->
+                        rotate(ray * 45f, center) { line(12f, 2.75f, 12f, 5.25f) }
                     }
                 }
                 Glyph.Clock -> {

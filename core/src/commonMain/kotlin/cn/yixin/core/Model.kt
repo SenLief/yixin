@@ -94,12 +94,14 @@ data class Draft(
     val energy: Energy = Energy.medium,
     val category: String? = null,
 ) {
-    fun validate() {
-        require(title.isNotBlank() && title.length <= 120 && title.hasPairedSurrogates()) {
-            "请填写标题，最多 120 个 UTF-16 码元。"
+    fun validate(existing: Draft? = null) {
+        val titleLimit = maxOf(120, existing?.title?.length ?: 0)
+        val noteLimit = maxOf(1000, existing?.note?.length ?: 0)
+        require(title.isNotBlank() && title.length <= titleLimit && title.hasPairedSurrogates()) {
+            "请填写标题，最多 ${titleLimit} 个 UTF-16 码元。"
         }
-        require(note.length <= 1000 && note.hasPairedSurrogates()) {
-            "备注最多 1000 个 UTF-16 码元。"
+        require(note.length <= noteLimit && note.hasPairedSurrogates()) {
+            "备注最多 ${noteLimit} 个 UTF-16 码元。"
         }
         require(dueDate == null || validDate(dueDate)) { "日期无效，请使用 YYYY-MM-DD。" }
         require(estimatedMinutes == null || estimatedMinutes in 1..1440) {

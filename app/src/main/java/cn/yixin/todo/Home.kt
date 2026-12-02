@@ -99,7 +99,7 @@ internal fun Home(deck: DeckState, model: YixinViewModel) {
             if (!calendar) Spacer(Modifier.weight(1f))
             Column(Modifier.fillMaxWidth().padding(top = if (landscape) 4.dp else 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
-                HomeHeading(calendar, showEyebrow = !short)
+                HomeHeading(calendar)
                 Spacer(Modifier.height(if (short) 16.dp else 21.dp))
                 if (calendar) {
                     val addForSelectedDate = { model.open(Screen.Editor(null, defaultDueDate = calendarDate)) }
@@ -168,13 +168,11 @@ internal fun HomeTool(glyph: Glyph, label: String, onClick: () -> Unit, enabled:
 }
 
 @Composable
-private fun HomeHeading(calendar: Boolean, showEyebrow: Boolean) {
+private fun HomeHeading(calendar: Boolean) {
     val c = LocalYixinColors.current
-    if (showEyebrow) {
-        Text("ONE THING, WHOLE HEART.", color = c.muted, fontSize = 9.sp, lineHeight = 13.sp,
-            letterSpacing = 2.5.sp, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(10.dp))
-    }
+    Text("ONE THING, WHOLE HEART.", color = c.muted, fontSize = 9.sp, lineHeight = 13.sp,
+        letterSpacing = 2.5.sp, textAlign = TextAlign.Center)
+    Spacer(Modifier.height(10.dp))
     Text(
         if (calendar) "给每一件，留一点时间。" else "此刻，只做这一件。",
         color = c.ink, fontFamily = FontFamily.Serif, fontSize = 25.sp, lineHeight = 37.sp,

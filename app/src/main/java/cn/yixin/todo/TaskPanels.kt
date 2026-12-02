@@ -156,6 +156,7 @@ internal fun PinButton(pinned: Boolean, onClick: () -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TaskDetails(task: Task, deck: DeckState, model: YixinViewModel) {
+    var delete by remember(task.id) { mutableStateOf(false) }
     val c = LocalYixinColors.current
     val pinned = deck.pinnedId == task.id
     val selectable = deck.canSelect(task)
@@ -210,7 +211,24 @@ internal fun TaskDetails(task: Task, deck: DeckState, model: YixinViewModel) {
                 Text("做好了", textAlign = TextAlign.Center)
             }
         }
+        TextButton(onClick = { delete = true }, modifier = Modifier.align(Alignment.End)) {
+            Text("删除任务", color = MaterialTheme.colorScheme.error)
+        }
     }
+    if (delete) DeleteTaskDialog(task, dismiss = { delete = false }) {
+        delete = false
+        model.deleteTask(task.id)
+    }
+}
+
+@Composable
+internal fun DeleteTaskDialog(task: Task, dismiss: () -> Unit, delete: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss, title = { Text("删除「${task.title}」？") },
+        text = { Text("这将移除卡片及其专注记录。已关联 CalDAV 的任务还会在同步时从服务端删除。") },
+        confirmButton = { TextButton(onClick = delete) { Text("删除任务", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
 }
 
 @Composable
@@ -232,13 +250,14 @@ private fun DetailChip(text: String, dot: Color? = null, glyph: Glyph? = null) {
 internal fun TaskEditor(screen: Screen.Editor, deck: DeckState, model: YixinViewModel) {
     val c = LocalYixinColors.current
     val task = deck.task(screen.id)
-    val initialDate = if (task == null) screen.defaultDueDate else task.dueDate
-    var title by rememberSaveable(screen) { mutableStateOf(task?.title.orEmpty()) }
-    var note by rememberSaveable(screen) { mutableStateOf(task?.note.orEmpty()) }
+    val baseline = model.initialDraft(screen) ?: task?.draft()
+    val initialDate = if (baseline == null) screen.defaultDueDate else baseline.dueDate
+    var title by rememberSaveable(screen) { mutableStateOf(baseline?.title.orEmpty()) }
+    var note by rememberSaveable(screen) { mutableStateOf(baseline?.note.orEmpty()) }
     var date by rememberSaveable(screen) { mutableStateOf(initialDate) }
-    var minutes by rememberSaveable(screen) { mutableStateOf(task?.estimatedMinutes?.toString().orEmpty()) }
-    var energy by rememberSaveable(screen) { mutableStateOf(task?.energy ?: Energy.medium) }
-    var category by rememberSaveable(screen) { mutableStateOf(deck.activeCategory(task?.category)?.id) }
+    var minutes by rememberSaveable(screen) { mutableStateOf(baseline?.estimatedMinutes?.toString().orEmpty()) }
+    var energy by rememberSaveable(screen) { mutableStateOf(baseline?.energy ?: Energy.medium) }
+    var category by rememberSaveable(screen) { mutableStateOf(deck.activeCategory(baseline?.category)?.id) }
     var arrange by rememberSaveable(screen) { mutableStateOf(initialDate != null || task?.estimatedMinutes != null) }
     var datePicker by rememberSaveable(screen) { mutableStateOf(false) }
     var error by rememberSaveable(screen) { mutableStateOf<String?>(null) }
@@ -264,7 +283,7 @@ internal fun TaskEditor(screen: Screen.Editor, deck: DeckState, model: YixinView
             FormField("这一件，想做什么？") {
                 FormInput(
                     "这一件，想做什么？", title, { value ->
-                        title = limitText(value, 120)
+                        title = limitText(value, maxOf(120, baseline?.title?.length ?: 0))
                         error = null
                     },
                     placeholder = "例如：把旅行照片整理好", lines = 2,
@@ -273,7 +292,7 @@ internal fun TaskEditor(screen: Screen.Editor, deck: DeckState, model: YixinView
             }
             FormField("给自己一句提示", optional = true) {
                 FormInput(
-                    "给自己一句提示", note, { note = limitText(it, 1000) },
+                    "给自己一句提示", note, { note = limitText(it, maxOf(1000, baseline?.note?.length ?: 0)) },
                     placeholder = "把第一步写下来，会更容易开始。", lines = 3,
                 )
             }
@@ -315,14 +334,14 @@ internal fun TaskEditor(screen: Screen.Editor, deck: DeckState, model: YixinView
                 val trimmed = title.trim()
                 val estimate = minutes.toIntOrNull()
                 val draft = Draft(
-                    trimmed, note.trim(), date, estimate, energy, deck.activeCategory(category)?.id,
+                    trimmed, if (note == baseline?.note) note else note.trim(), date, estimate, energy, deck.activeCategory(category)?.id,
                 )
                 error = runCatching {
                     require(trimmed.isNotEmpty()) { "写下你想做的一件事。" }
                     require(minutes.isEmpty() || estimate != null && minutes.all { it in '0'..'9' }) {
                         "请输入 1 至 1440 的整数分钟数。"
                     }
-                    draft.validate()
+                    draft.validate(existing = baseline)
                 }.exceptionOrNull()?.message
                 if (error == null) {
                     focus.clearFocus()

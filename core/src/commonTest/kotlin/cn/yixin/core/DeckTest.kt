@@ -48,7 +48,7 @@ class DeckTest {
     }
 
     @Test fun separatesManualOrderFromSortAndArchive() {
-        val start = triple().complete("b", 5).move("c", -1)
+        val start = triple().copy(manualOrder = listOf("c", "b", "a")).complete("b", 5)
         assertEquals(listOf("c", "b", "a"), start.manualOrder)
         val restored = start.restore("b", 6)
         assertEquals(listOf("c", "b", "a"), restored.ordered().ids())

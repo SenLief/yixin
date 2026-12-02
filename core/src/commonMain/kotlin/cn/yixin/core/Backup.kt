@@ -73,7 +73,7 @@ fun decodeBackup(raw: String): Backup {
             }
             data.validatePrimitiveFields(web = false)
             val decoded = nativeJson.decodeFromJsonElement<NativeBackup>(root)
-            decoded.data.validateBackup()
+            decoded.data.validateBackup(allowCalDavText = true)
             return Backup(decoded.data, fromWeb = false)
         }
         require(root.version("schemaVersion") == 1) { "此版本的一心无法读取这个网页备份版本。" }
@@ -140,7 +140,7 @@ private fun JsonObject.validatePrimitiveFields(web: Boolean) {
     }
 }
 
-private fun DeckState.validateBackup() {
+private fun DeckState.validateBackup(allowCalDavText: Boolean = false) {
     require(datasetId.isNotBlank() && datasetId.length <= 100 && datasetId.hasPairedSurrogates()) {
         "备份的数据集编号无效。"
     }
@@ -155,7 +155,8 @@ private fun DeckState.validateBackup() {
     require(categoryIds.size == categories.size) { "类别编号重复。" }
     categories.forEach { it.validate() }
     tasks.forEach { task ->
-        task.draft().validate()
+        val draft = task.draft()
+        draft.validate(existing = draft.takeIf { allowCalDavText })
         require(task.id.length in 1..100 && task.id.hasPairedSurrogates() &&
             task.createdAt >= 0 && task.updatedAt >= 0 && (task.completedAt ?: 0) >= 0) {
             "备份中的任务编号或时间戳无效。"

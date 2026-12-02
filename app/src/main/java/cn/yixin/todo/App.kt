@@ -140,6 +140,7 @@ private fun Page(
         Screen.Archive -> TaskList(deck, model, archive = true)
         Screen.Categories -> Categories(deck, model)
         Screen.Backups -> Backups(model)
+        Screen.CalDav -> CalDavSettings(model)
         is Screen.Draw -> DrawScreen(screen, deck, model)
         is Screen.Focus -> FocusScreen(screen.id, deck, model, rotateFocus)
         is Screen.Review -> BackupReview(screen, model)

@@ -11,14 +11,17 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
@@ -31,17 +34,23 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.core.content.FileProvider
+import cn.yixin.core.Category
 import cn.yixin.core.DeckState
 import cn.yixin.core.Draft
+import cn.yixin.core.Energy
 import cn.yixin.core.FocusMode
 import cn.yixin.core.HomeView
 import cn.yixin.core.Sort
+import cn.yixin.core.TagColor
 import cn.yixin.core.add
+import cn.yixin.core.addCategory
+import cn.yixin.core.cardsFor
 import cn.yixin.core.decodeBackup
 import cn.yixin.core.encodeBackup
 import java.io.File
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -54,6 +63,122 @@ import org.junit.runner.RunWith
 class YixinFlowTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
+    @Test fun opensCalDavSettingsWithAnEmptyConnectionForm() {
+        await("卡片叠")
+        ui.onNodeWithContentDescription("设置").performClick()
+        ui.onNodeWithText("CalDAV 同步").performScrollTo().performClick()
+        await("查找待办列表")
+        ui.onNodeWithText("查找待办列表").assertIsNotEnabled()
+        ui.onNodeWithText("CalDAV 地址").assertIsDisplayed()
+    }
+
+    @Test fun movesATaskToTodayWithoutSelectingItOrChangingManualOrder() {
+        await("卡片叠")
+        val model = model()
+        val repo = (ui.activity.application as YixinApplication).repository
+        val previous = checkNotNull(model.state.value)
+        val date = LocalDate.now()
+        val pinned = UUID.randomUUID().toString()
+        val target = UUID.randomUUID().toString()
+        val title = "一键安排今天"
+        val before = runBlocking {
+            repo.change {
+                val deck = it.add(pinned, Draft("眼前任务", dueDate = date.toString()), 1)
+                    .add(target, Draft(title, note = "保留备注", dueDate = date.plusDays(2).toString()), 2)
+                deck.copy(currentId = pinned, pinnedId = pinned, manualOrder = listOf(pinned, target) + it.manualOrder,
+                    preferences = deck.preferences.copy(sortMode = Sort.manual))
+            }
+        }
+
+        try {
+            ui.onNodeWithText("卡片叠").performScrollTo().performClick()
+            await("全部类别")
+            ui.onNodeWithContentDescription("向前移动").assertDoesNotExist()
+            ui.onNodeWithContentDescription("向后移动").assertDoesNotExist()
+            ui.onNodeWithText("添加到今天").assertDoesNotExist()
+            ui.onNodeWithText("已在今天").assertDoesNotExist()
+            ui.onNodeWithContentDescription("将「$title」添加到今天").assertIsEnabled().performClick()
+
+            ui.waitUntil(8_000) { model.state.value?.task(target)?.dueDate == date.toString() }
+            ui.onNodeWithContentDescription("「$title」已在今天").assertIsNotEnabled()
+            val after = checkNotNull(model.state.value)
+            assertEquals(before.manualOrder, after.manualOrder)
+            assertEquals(pinned, after.currentId)
+            assertEquals(pinned, after.pinnedId)
+            assertEquals("保留备注", after.task(target)?.note)
+            val todayOnly = after.copy(preferences = after.preferences.copy(sortMode = Sort.today))
+            assertTrue(todayOnly.cardsFor(date.toString()).any { it.id == target })
+        } finally {
+            runBlocking {
+                repo.deleteTask(target)
+                repo.deleteTask(pinned)
+                repo.change { it.copy(currentId = previous.currentId, pinnedId = previous.pinnedId,
+                    preferences = it.preferences.copy(sortMode = previous.preferences.sortMode)) }
+            }
+        }
+    }
+
+    @Test fun showsTheHomeTaglineAndSortsTheStackIndependentlyOfTheHome() {
+        await("ONE THING, WHOLE HEART.")
+        val model = model()
+        val repo = (ui.activity.application as YixinApplication).repository
+        val previous = checkNotNull(model.state.value)
+        val tasks = List(4) { UUID.randomUUID().toString() }
+        val category = Category("category-${UUID.randomUUID()}", "排序验证", TagColor.blue)
+        val first = "排序·先添加"
+        val second = "排序·需要专注"
+        val third = "排序·较早到期"
+        val today = LocalDate.now()
+
+        runBlocking {
+            repo.change {
+                it.addCategory(category)
+                    .add(tasks[0], Draft(first, energy = Energy.low, category = category.id), 1)
+                    .add(tasks[1], Draft(second, dueDate = today.plusDays(3).toString(), energy = Energy.high, category = category.id), 2)
+                    .add(tasks[2], Draft(third, dueDate = today.plusDays(1).toString(), category = category.id), 3)
+                    .add(tasks[3], Draft("排序·其他类别"), 4)
+                    .copy(pinnedId = null, preferences = it.preferences.copy(sortMode = Sort.shortest))
+            }
+        }
+
+        fun assertOrder(vararg titles: String) {
+            val positions = titles.map { ui.onNodeWithText(it).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top }
+            assertTrue(positions.zipWithNext().all { (before, after) -> before < after })
+        }
+
+        try {
+            ui.onNodeWithText("卡片叠").performScrollTo().performClick()
+            await("按添加顺序")
+            ui.onNodeWithText("完成归档").assertDoesNotExist()
+            click("全部类别")
+            ui.onNode(hasText(category.name) and hasAnyAncestor(isPopup())).performClick()
+            ui.onNodeWithText("排序·其他类别").assertDoesNotExist()
+            assertOrder(first, second, third)
+
+            click("按添加顺序")
+            click("按截止日期")
+            assertOrder(third, second, first)
+
+            click("按截止日期")
+            click("按优先级")
+            assertOrder(second, third, first)
+            assertEquals(Sort.shortest, model.state.value?.preferences?.sortMode)
+
+        } finally {
+            runBlocking {
+                tasks.forEach { repo.deleteTask(it) }
+                repo.change {
+                    it.copy(
+                        categories = it.categories.filterNot { tag -> tag.id == category.id },
+                        pinnedId = previous.pinnedId,
+                        currentId = previous.currentId,
+                        preferences = previous.preferences,
+                    )
+                }
+            }
+        }
+    }
+
     @Test fun createsPinsFocusesPausesAndArchivesThroughTheNativeUi() {
         val title = "离线验证 ${UUID.randomUUID().toString().take(8)} 🚀"
         openNewTask()
@@ -61,7 +186,8 @@ class YixinFlowTest {
         submitNew()
         // The repository can already contain data on an upgrade run.
         ui.onNodeWithText("卡片叠").performScrollTo().performClick()
-        await("完成归档")
+        await("全部类别")
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(title))
         click(title)
         click("展开")
         ui.onNodeWithContentDescription("置顶").performClick()
@@ -330,8 +456,9 @@ class YixinFlowTest {
             assertEquals(today.toString(), model.state.value?.tasks?.single { it.title == newTitle }?.dueDate)
 
             ui.onNodeWithText("卡片叠").performScrollTo().performClick()
-            await("完成归档")
-            ui.onNodeWithText(upcoming).performScrollTo().assertIsDisplayed()
+            await("全部类别")
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(upcoming))
+            ui.onNodeWithText(upcoming).assertIsDisplayed()
             ui.onNodeWithContentDescription("返回").performClick()
             awaitHome()
         } finally {

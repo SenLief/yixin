@@ -2,13 +2,21 @@
 
 ## 项目介绍
 
-一心是一款离线待办与专注计时应用。主界面一次展示一张任务卡片，左右滑动即可切换。也可以打开日历，点日期查看当天的待办。
+一心是一款支持离线使用和 CalDAV 同步的待办与专注计时应用。主界面一次展示一张任务卡片，左右滑动即可切换。也可以打开日历，点日期查看当天的待办。
 
-- 用「新安排」添加任务，在「卡片叠」查看和排序待办，在「收好」查看完成记录。
+- 用「新安排」添加任务，在「卡片叠」筛选、排序待办或点太阳安排到今天，在「收好」查看完成记录。
 - 从任务中直接进入专注。支持正计时、倒计时和横竖屏，暂停进度按任务保留。
 - 任务、设置和计时进度保存在本机。支持导出 JSON 备份，也可以导入网页端的备份。
 
 应用使用 Kotlin、Jetpack Compose 和 Room，支持 Android 8.0（API 26）及以上。
+
+### 连接 Vikunja 或其他 CalDAV 服务
+
+1. 在服务端复制支持待办（`VTODO`）的 HTTPS CalDAV 地址。Vikunja 的地址和专用令牌在「设置 → CalDAV」中获取。
+2. 在一心打开「设置 → CalDAV 同步」，填写地址、用户名和密码或令牌，查找并选择项目，然后点「连接并同步」。
+3. 新建任务和该项目中的编辑、完成、恢复、删除会双向同步。编辑可同步标题、备注和到期日。正在使用应用时会自动同步，也可在设置页点「立即同步」。同一个字段在两端都有改动时，可在同步设置中选择保留哪一方。
+
+一次连接一个项目。连接前已有的本机任务仍只保存在本机。断开或切换连接时，该项目的本机缓存和待同步修改会保留，重新连回同一项目即可继续。卡片顺序、置顶、类别、预计用时和专注进度由一心管理。凭据使用 Android Keystore 加密，JSON 备份只包含本机任务和设置。
 
 ### 界面截图
 
@@ -41,7 +49,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ### 测试
 
 ```sh
-./gradlew :core:jvmTest :app:lintDebug
+./gradlew :core:jvmTest :data:testDebugUnitTest :app:lintDebug
 ```
 
 Room 和界面测试会写入测试数据，请使用专用模拟器或测试设备。
@@ -50,11 +58,11 @@ Room 和界面测试会写入测试数据，请使用专用模拟器或测试设
 ./gradlew :data:connectedDebugAndroidTest :app:connectedDebugAndroidTest
 ```
 
-### CI 构建
+### 版本与 CI
 
-每次推送 `main` 都会生成带构建编号的 Beta APK，例如 `0.0.2-beta.1-build.8`，并发布到 GitHub Releases 的预发行区。Android 内部的 `versionCode` 随 Actions 构建编号递增。
+版本标签使用 `vX.Y.Z`，例如 `v0.0.2`。APK 的 `versionName` 使用 `X.Y.Z`，每次发布时递增 `versionCode`。GitHub Actions 在分支、拉取请求和版本标签上运行测试与构建。标签构建会校验标签与 APK 版本一致。
 
-覆盖安装还要求签名一致。通过 Actions Secrets 配置并沿用同一份发布密钥，即可在后续版本间覆盖安装。签名 Secrets 为空时发布的 `-debug.apk` 用于安装测试。
+需要本地签名时，先运行 `./gradlew :app:assembleRelease`，再使用原有发布密钥运行 `bash scripts/sign-apk.sh v0.0.2`。签名信息通过环境变量提供。
 
 ### 模块结构
 

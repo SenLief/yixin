@@ -16,7 +16,6 @@ import cn.yixin.core.addCategory
 import cn.yixin.core.complete
 import cn.yixin.core.deleteCategory
 import cn.yixin.core.edit
-import cn.yixin.core.move
 import cn.yixin.core.saveProgress
 import cn.yixin.core.select
 import cn.yixin.core.togglePin
@@ -43,7 +42,7 @@ class RoomDeckRepositoryTest {
                     it.add("a", Draft("工作🚀", category = "work"), 1)
                         .add("b", Draft("已完成"), 2)
                         .add("c", Draft("专注"), 3)
-                        .complete("b", 4).move("c", -1).select("c").togglePin("c")
+                        .copy(manualOrder = listOf("c", "b", "a")).complete("b", 4).select("c").togglePin("c")
                         .deleteCategory("work").saveProgress(FocusProgress("c", FocusMode.countup, 1_500_000, 3_440))
                         .copy(shuffleSeed = 77, preferences = it.preferences.copy(theme = Mood.night, sortMode = Sort.today))
                 }
@@ -143,6 +142,42 @@ class RoomDeckRepositoryTest {
                 it.open()
                 assertNull(it.state.value?.activeCategory("category-new"))
                 assertNull(it.state.value?.task("a")?.category)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
+    @Test fun removesMultipleBatchesWithTheirProgressAndCategoryInOneCommit() = runBlocking {
+        val name = "${UUID.randomUUID()}.db"
+        val category = Category("category-removals", "待清理", TagColor.blue)
+        val ids = List(SQLITE_BATCH_SIZE + 1) { "remove-$it" }
+        try {
+            RoomDeckRepository(context, name) { "dataset" }.use { repository ->
+                repository.open()
+                repository.change { state ->
+                    ids.fold(state.addCategory(category).add("keep", Draft("保留"), 1)) { deck, id ->
+                        deck.add(id, Draft(id, category = category.id), 2)
+                            .saveProgress(FocusProgress(id, FocusMode.countup, 60_000))
+                    }
+                }
+                repository.change { deck ->
+                    deck.copy(
+                        tasks = deck.tasks.filter { it.id == "keep" },
+                        categories = deck.categories.filterNot { it.id == category.id },
+                        manualOrder = listOf("keep"),
+                        progress = emptyList(),
+                    )
+                }
+            }
+            RoomDeckRepository(context, name) { "unused" }.use { repository ->
+                repository.open()
+                val deck = checkNotNull(repository.state.value)
+                assertEquals(listOf("keep"), deck.tasks.map { it.id })
+                assertEquals(listOf("keep"), deck.manualOrder)
+                assertTrue(deck.progress.isEmpty())
+                assertNull(deck.activeCategory(category.id))
             }
         } finally {
             context.deleteDatabase(name)

@@ -2,6 +2,7 @@ package cn.yixin.data
 
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -81,10 +82,27 @@ internal data class ProgressRow(
     val elapsedMs: Long,
 )
 
+@Entity(tableName = "caldav_tasks", indices = [Index(value = ["scope", "uid"], unique = true)])
+internal data class CalDavBinding(
+    @PrimaryKey val taskId: String,
+    val scope: String,
+    val uid: String,
+    val href: String? = null,
+    val etag: String? = null,
+    @Embedded(prefix = "base_") val base: SyncFields? = null,
+    @Embedded(prefix = "sent_") val sent: SyncFields? = null,
+    val deleting: Boolean = false,
+)
+
+internal data class CalDavLocation(val uid: String, val href: String)
+
 @Dao
 internal interface DeckDao {
     @Query("SELECT * FROM device_state WHERE slot = 0")
     suspend fun device(): DeviceRow?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM tasks) OR EXISTS(SELECT 1 FROM categories)")
+    suspend fun hasDeckData(): Boolean
 
     @Query("SELECT * FROM categories ORDER BY position")
     suspend fun categories(): List<CategoryRow>
@@ -98,6 +116,27 @@ internal interface DeckDao {
     @Query("SELECT * FROM focus_progress ORDER BY taskId")
     suspend fun progress(): List<ProgressRow>
 
+    @Query("SELECT uid, href FROM caldav_tasks WHERE scope = :scope AND href IS NOT NULL")
+    suspend fun bindingLocations(scope: String): List<CalDavLocation>
+
+    @Query("SELECT * FROM caldav_tasks WHERE scope = :scope")
+    suspend fun bindings(scope: String): List<CalDavBinding>
+
+    @Query("SELECT * FROM caldav_tasks WHERE taskId = :id")
+    suspend fun binding(id: String): CalDavBinding?
+
+    @Upsert suspend fun putBinding(binding: CalDavBinding)
+    @Upsert suspend fun putBindings(bindings: List<CalDavBinding>)
+
+    @Query("DELETE FROM caldav_tasks WHERE taskId IN (:ids)")
+    suspend fun removeBindings(ids: List<String>)
+
+    @Query("DELETE FROM manual_order WHERE taskId IN (:ids)")
+    suspend fun removeOrder(ids: List<String>)
+
+    @Query("DELETE FROM tasks WHERE id IN (:ids)")
+    suspend fun removeTasks(ids: List<String>)
+
     @Insert suspend fun insertDevice(device: DeviceRow)
     @Update suspend fun updateDevice(device: DeviceRow)
     @Upsert suspend fun putCategories(categories: List<CategoryRow>)
@@ -107,16 +146,16 @@ internal interface DeckDao {
     @Insert suspend fun insertProgress(progress: List<ProgressRow>)
     @Update suspend fun updateProgress(progress: List<ProgressRow>)
 
-    @Query("DELETE FROM categories WHERE id = :id")
-    suspend fun removeCategory(id: String)
+    @Query("DELETE FROM categories WHERE id IN (:ids)")
+    suspend fun removeCategories(ids: List<String>)
 
-    @Query("DELETE FROM focus_progress WHERE taskId = :id")
-    suspend fun removeProgress(id: String)
+    @Query("DELETE FROM focus_progress WHERE taskId IN (:ids)")
+    suspend fun removeProgress(ids: List<String>)
 }
 
 @Database(
-    entities = [CategoryRow::class, TaskRow::class, OrderRow::class, DeviceRow::class, ProgressRow::class],
-    version = 1,
+    entities = [CategoryRow::class, TaskRow::class, OrderRow::class, DeviceRow::class, ProgressRow::class, CalDavBinding::class],
+    version = 2,
     exportSchema = true,
 )
 internal abstract class YixinDatabase : RoomDatabase() {

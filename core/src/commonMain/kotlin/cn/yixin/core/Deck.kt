@@ -73,7 +73,7 @@ fun DeckState.add(id: String, draft: Draft, at: Long): DeckState {
 }
 
 fun DeckState.edit(id: String, draft: Draft, at: Long): DeckState {
-    draft.validate()
+    draft.validate(existing = task(id)?.draft())
     return copy(tasks = tasks.map {
         if (it.id == id) it.copy(
             title = draft.title.trim(), note = draft.note, dueDate = draft.dueDate,
@@ -125,21 +125,6 @@ fun DeckState.restore(id: String, at: Long, undo: Completion? = null): DeckState
         tasks = tasks.map { if (it.id == id) it.copy(completedAt = null, updatedAt = at) else it },
         currentId = if (undo != null && pinnedId == null) id else current()?.id ?: id,
     )
-}
-
-fun DeckState.move(id: String, direction: Int): DeckState {
-    if (preferences.sortMode != Sort.manual || pinnedId != null) return this
-    val active = ordered().map { it.id }
-    val from = active.indexOf(id)
-    if (from < 0) return this
-    val neighbor = active.getOrNull(from + direction) ?: return this
-    return copy(manualOrder = manualOrder.map {
-        when (it) {
-            id -> neighbor
-            neighbor -> id
-            else -> it
-        }
-    })
 }
 
 fun DeckState.addCategory(category: Category): DeckState {

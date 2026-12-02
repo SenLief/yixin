@@ -76,6 +76,9 @@ internal fun Settings(deck: DeckState, model: YixinViewModel) {
                 Switch(p.reduceMotion, onCheckedChange = { checked -> model.preferences { it.copy(reduceMotion = checked) } })
             }
         }
+        SettingsGroup("同步") {
+            SettingsLink("CalDAV 同步") { model.open(Screen.CalDav) }
+        }
         SettingsGroup("本地数据") {
             SettingsLink("备份与迁移") { model.open(Screen.Backups) }
         }

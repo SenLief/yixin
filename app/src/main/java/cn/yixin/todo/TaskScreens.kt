@@ -4,14 +4,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -20,9 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.yixin.core.CategoryFilter
 import cn.yixin.core.DeckState
-import cn.yixin.core.Sort
 import cn.yixin.core.Task
 import cn.yixin.core.matches
 import java.time.Instant
@@ -72,10 +71,11 @@ internal fun <T> ChoiceField(
     selected: T,
     choices: List<T>,
     label: (T) -> String,
+    modifier: Modifier = Modifier,
     onSelect: (T) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
+    Column(modifier.fillMaxWidth()) {
         if (title.isNotEmpty()) Text(title, color = LocalYixinColors.current.muted, style = MaterialTheme.typography.labelLarge)
         Box {
             OutlinedButton(
@@ -97,11 +97,27 @@ internal fun <T> ChoiceField(
     }
 }
 
+private enum class StackSort(val label: String) {
+    added("按添加顺序"), due("按截止日期"), priority("按优先级");
+
+    fun comparator(): Comparator<Task> {
+        val addedOrder = compareBy<Task>(Task::createdAt).thenBy(Task::id)
+        return when (this) {
+            added -> addedOrder
+            due -> compareBy<Task> { it.dueDate == null }.thenBy(Task::dueDate).then(addedOrder)
+            priority -> compareByDescending<Task>(Task::energy).then(addedOrder)
+        }
+    }
+}
+
 @Composable
 internal fun TaskList(deck: DeckState, model: YixinViewModel, archive: Boolean) {
     val c = LocalYixinColors.current
+    val today by model.today.collectAsStateWithLifecycle()
     val categories = remember(deck.categories) { deck.categories.filterNot { it.deleted } }
+    var pendingDelete by remember { mutableStateOf<Task?>(null) }
     var storedFilter by rememberSaveable { mutableStateOf("") }
+    var sort by rememberSaveable { mutableStateOf(StackSort.added) }
     val filterId = storedFilter.takeIf { it == "-" || categories.any { category -> category.id == it } }.orEmpty()
     val filter = when (filterId) {
         "" -> CategoryFilter.All
@@ -110,23 +126,30 @@ internal fun TaskList(deck: DeckState, model: YixinViewModel, archive: Boolean) 
     }
     val tasks = if (archive) remember(deck.tasks) {
         deck.tasks.filter { it.completedAt != null }.sortedByDescending { it.completedAt }
-    } else rememberOrderedTasks(deck)
-    val currentId = if (archive) null else deck.current(tasks)?.id
+    } else remember(deck.tasks, deck.pinnedId, sort) {
+        deck.tasks.filter { it.completedAt == null }
+            .sortedWith(compareByDescending<Task> { it.id == deck.pinnedId }.then(sort.comparator()))
+    }
+    val currentId = if (archive) null else deck.current()?.id
     val visible = if (filter == CategoryFilter.All) tasks
         else remember(tasks, deck.categories, filter) { tasks.filter { deck.matches(it, filter) } }
     Frame(if (archive) "完成归档" else "卡片叠", model::back) {
-        if (!archive) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = { model.open(Screen.Archive) }) { Text("完成归档") }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ChoiceField(
+                "按类别查看", filterId, listOf("", "-") + categories.map { it.id },
+                label = {
+                    when (it) {
+                        "" -> "全部类别"
+                        "-" -> "未分类"
+                        else -> deck.activeCategory(it)?.name.orEmpty()
+                    }
+                },
+                modifier = Modifier.weight(1f),
+            ) { storedFilter = it }
+            if (!archive) {
+                ChoiceField("排序", sort, StackSort.entries, StackSort::label, Modifier.weight(1f)) { sort = it }
             }
         }
-        ChoiceField("按类别查看", filterId, listOf("", "-") + categories.map { it.id }, {
-            when (it) {
-                "" -> "全部类别"
-                "-" -> "未分类"
-                else -> deck.activeCategory(it)?.name.orEmpty()
-            }
-        }) { storedFilter = it }
         Spacer(Modifier.height(10.dp))
         if (!archive && deck.pinnedId != null) {
             Text("置顶期间只可打开置顶任务。", color = c.muted, style = MaterialTheme.typography.bodySmall)
@@ -139,26 +162,34 @@ internal fun TaskList(deck: DeckState, model: YixinViewModel, archive: Boolean) 
             Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp),
             contentPadding = PaddingValues(bottom = 22.dp),
         ) {
-            itemsIndexed(visible, key = { _, task -> task.id }) { index, task ->
+            items(visible, key = Task::id) { task ->
                 val selectable = !archive && deck.canSelect(task)
-                TaskRow(task, deck, enabled = selectable,
-                    onClick = { model.select(task.id) }) {
-                    when {
-                        archive -> TextButton(onClick = { model.restore(task.id) }) { Text("恢复") }
-                        selectable -> {
-                            if (filter == CategoryFilter.All && deck.preferences.sortMode == Sort.manual && deck.pinnedId == null) {
-                                IconButton(onClick = { model.move(task.id, -1) }, enabled = index > 0,
-                                    modifier = Modifier.size(44.dp)) { Icon(Icons.Filled.KeyboardArrowUp, "向前移动") }
-                                IconButton(onClick = { model.move(task.id, 1) }, enabled = index < tasks.lastIndex,
-                                    modifier = Modifier.size(44.dp)) { Icon(Icons.Filled.KeyboardArrowDown, "向后移动") }
-                            }
-                            if (currentId == task.id) {
-                                PinButton(deck.pinnedId == task.id, onClick = { model.pin(task.id) })
-                            }
+                TaskRow(task, deck, enabled = selectable, onClick = { model.select(task.id) }) {
+                    if (archive) {
+                        TextButton(onClick = { model.restore(task.id) }) { Text("恢复") }
+                        TextButton(onClick = { pendingDelete = task }) { Text("删除") }
+                    } else {
+                        if (selectable && currentId == task.id) {
+                            PinButton(deck.pinnedId == task.id, onClick = { model.pin(task.id) })
+                        }
+                        val isToday = task.dueDate == today
+                        IconButton(onClick = { model.addToToday(task.id) }, enabled = !isToday) {
+                            HomeGlyph(
+                                if (isToday) Glyph.SunFilled else Glyph.Sun,
+                                if (isToday) c.accent else c.muted,
+                                Modifier.size(20.dp),
+                                if (isToday) "「${task.title}」已在今天" else "将「${task.title}」添加到今天",
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+    pendingDelete?.let { task ->
+        DeleteTaskDialog(task, dismiss = { pendingDelete = null }) {
+            pendingDelete = null
+            model.deleteTask(task.id)
         }
     }
 }

@@ -2,13 +2,17 @@ package cn.yixin.data
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.migration.Migration
 import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
 import cn.yixin.core.Category
 import cn.yixin.core.DeckState
+import cn.yixin.core.Draft
 import cn.yixin.core.FocusProgress
 import cn.yixin.core.Preferences
 import cn.yixin.core.Repository
 import cn.yixin.core.Task
+import cn.yixin.core.add
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +26,8 @@ class RoomDeckRepository internal constructor(
     private val newId: () -> String,
 ) : Repository, AutoCloseable {
     constructor(context: Context, databaseName: String = "yixin.db", newId: () -> String) : this(
-        Room.databaseBuilder(context.applicationContext, YixinDatabase::class.java, databaseName).build(),
+        Room.databaseBuilder(context.applicationContext, YixinDatabase::class.java, databaseName)
+            .addMigrations(caldavMigration).build(),
         newId,
     )
 
@@ -32,13 +37,14 @@ class RoomDeckRepository internal constructor(
     override val state = committed.asStateFlow()
 
     override suspend fun open() {
+        if (committed.value != null) return
         mutex.withLock {
             if (committed.value != null) return
             committed.value = database.withTransaction {
                 val device = dao.device()
                 if (device != null) dao.read(device)
                 else {
-                    check(dao.tasks().isEmpty() && dao.categories().isEmpty()) { "数据库缺少数据集信息。" }
+                    check(!dao.hasDeckData()) { "数据库缺少数据集信息。" }
                     val initial = DeckState(newId())
                     dao.persist(null, initial)
                     initial
@@ -47,17 +53,43 @@ class RoomDeckRepository internal constructor(
         }
     }
 
-    override suspend fun change(transform: (DeckState) -> DeckState): DeckState =
-        withContext(Dispatchers.Default) {
-            mutex.withLock {
-                val previous = checkNotNull(committed.value)
-                val next = transform(previous)
-                if (previous != next) withContext(NonCancellable) {
-                    database.withTransaction { dao.persist(previous, next) }
-                    committed.value = next
-                }
-                next
+    override suspend fun change(transform: (DeckState) -> DeckState): DeckState = locked { previous ->
+        val next = transform(previous)
+        if (previous == next) next else commit(previous) { next to next }
+    }
+
+    suspend fun addTask(id: String, draft: Draft, at: Long, scope: String?): Unit = syncChange { deck ->
+        val next = deck.add(id, draft, at)
+        if (scope != null) putBinding(CalDavBinding(id, scope, id))
+        next to Unit
+    }
+
+    suspend fun deleteTask(id: String): Unit = syncChange { deck ->
+        binding(id)?.let { row ->
+            if (row.base == null && row.sent == null) removeBindings(listOf(id))
+            else putBinding(row.copy(deleting = true))
+        }
+        deck.withoutTask(id) to Unit
+    }
+
+    internal suspend fun bindingLocations(scope: String) = dao.bindingLocations(scope)
+
+    internal suspend fun <T> syncChange(transform: suspend DeckDao.(DeckState) -> Pair<DeckState, T>): T =
+        locked { previous -> commit(previous) { transform(previous) } }
+
+    private suspend fun <T> locked(action: suspend (DeckState) -> T): T = withContext(Dispatchers.Default) {
+        mutex.withLock { action(checkNotNull(committed.value)) }
+    }
+
+    private suspend fun <T> commit(previous: DeckState, transform: suspend DeckDao.() -> Pair<DeckState, T>): T =
+        withContext(NonCancellable) {
+            val (next, result) = database.withTransaction {
+                val outcome = dao.transform()
+                if (previous != outcome.first) dao.persist(previous, outcome.first)
+                outcome
             }
+            committed.value = next
+            result
         }
 
     override fun close() = database.close()
@@ -82,16 +114,17 @@ private suspend fun DeckDao.persist(previous: DeckState?, next: DeckState) {
     val removedCategories = if (previous?.categories !== next.categories) {
         val oldRows = previous?.categories.orEmpty().mapIndexed { index, item -> item.toRow(index) }
         val newRows = next.categories.mapIndexed { index, item -> item.toRow(index) }
-        val updates = changed(oldRows, newRows, CategoryRow::id)
-        if (updates.isNotEmpty()) putCategories(updates)
-        oldRows.map { it.id }.toSet() - newRows.map { it.id }.toSet()
+        val rows = rowChanges(oldRows, newRows, CategoryRow::id) { it }
+        val changes = rows.inserts + rows.updates
+        if (changes.isNotEmpty()) putCategories(changes)
+        rows.removedIds
     } else emptySet()
-    if (previous?.tasks !== next.tasks) {
+    val removedTasks = if (previous?.tasks !== next.tasks) {
         val rows = rowChanges(previous?.tasks.orEmpty(), next.tasks, Task::id, Task::toRow)
         if (rows.inserts.isNotEmpty()) insertTasks(rows.inserts)
         if (rows.updates.isNotEmpty()) updateTasks(rows.updates)
-    }
-    removedCategories.forEach { removeCategory(it) }
+        rows.removedIds
+    } else emptySet()
     if (previous?.manualOrder != next.manualOrder) {
         val oldPositions = previous?.manualOrder.orEmpty().withIndex().associate { it.value to it.index }
         val newOrder = next.manualOrder.mapIndexedNotNull { index, id ->
@@ -102,14 +135,21 @@ private suspend fun DeckDao.persist(previous: DeckState?, next: DeckState) {
     if (previous?.progress !== next.progress) {
         persistProgress(previous?.progress.orEmpty(), next.progress)
     }
+    for (ids in removedTasks.chunked(SQLITE_BATCH_SIZE)) {
+        removeOrder(ids)
+        removeTasks(ids)
+    }
+    for (ids in removedCategories.chunked(SQLITE_BATCH_SIZE)) removeCategories(ids)
     val device = next.toDevice()
     if (previous == null) insertDevice(device)
     else if (previous.toDevice() != device) updateDevice(device)
 }
 
+internal const val SQLITE_BATCH_SIZE = 500
+
 private suspend fun DeckDao.persistProgress(previous: List<FocusProgress>, next: List<FocusProgress>) {
     val rows = rowChanges(previous, next, FocusProgress::taskId, FocusProgress::toRow)
-    rows.removedIds.forEach { removeProgress(it) }
+    for (ids in rows.removedIds.chunked(SQLITE_BATCH_SIZE)) removeProgress(ids)
     if (rows.inserts.isNotEmpty()) insertProgress(rows.inserts)
     if (rows.updates.isNotEmpty()) updateProgress(rows.updates)
 }
@@ -128,11 +168,6 @@ private fun <T : Any, R> rowChanges(previous: List<T>, next: List<T>, id: (T) ->
     return RowChanges(inserts, updates, previousById.keys)
 }
 
-private fun <T> changed(previous: List<T>, next: List<T>, key: (T) -> String): List<T> {
-    val byId = previous.associateBy(key)
-    return next.filter { byId[key(it)] != it }
-}
-
 private fun FocusProgress.toRow() = ProgressRow(taskId, mode, durationMs, elapsedMs)
 private fun Category.toRow(position: Int) = CategoryRow(id, name, color, deleted, position)
 private fun Task.toRow() = TaskRow(id, title, note, dueDate, estimatedMinutes, energy, category, createdAt, updatedAt, completedAt)
@@ -144,3 +179,27 @@ private fun DeckState.toDevice() = DeviceRow(
     homeView = preferences.homeView, focusMode = preferences.focusMode, focusMinutes = preferences.focusMinutes,
     focusStyle = preferences.focusStyle, reduceMotion = preferences.reduceMotion,
 )
+
+internal val caldavMigration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `caldav_tasks` (
+                `taskId` TEXT NOT NULL, `scope` TEXT NOT NULL, `uid` TEXT NOT NULL, `href` TEXT, `etag` TEXT,
+                `deleting` INTEGER NOT NULL, `base_title` TEXT, `base_note` TEXT, `base_due` TEXT,
+                `base_completed` INTEGER, `sent_title` TEXT, `sent_note` TEXT, `sent_due` TEXT,
+                `sent_completed` INTEGER, PRIMARY KEY(`taskId`))""".trimIndent(),
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_caldav_tasks_scope_uid` ON `caldav_tasks` (`scope`, `uid`)")
+    }
+}
+
+internal fun DeckState.withoutTask(id: String): DeckState {
+    if (task(id) == null) return this
+    val next = copy(
+        tasks = tasks.filterNot { it.id == id },
+        manualOrder = manualOrder.filterNot { it == id },
+        progress = progress.filterNot { it.taskId == id },
+        pinnedId = pinnedId.takeUnless { it == id },
+    )
+    return if (currentId == id) next.copy(currentId = next.current()?.id) else next
+}
