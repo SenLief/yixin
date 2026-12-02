@@ -60,9 +60,9 @@ Room 和界面测试会写入测试数据，请使用专用模拟器或测试设
 
 ### 版本与 CI
 
-版本标签使用 `vX.Y.Z`，例如 `v0.0.2`。APK 的 `versionName` 使用 `X.Y.Z`，每次发布时递增 `versionCode`。GitHub Actions 在分支、拉取请求和版本标签上运行测试与构建。标签构建会校验标签与 APK 版本一致。
+版本标签使用 `vX.Y.Z`，例如 `v0.0.3`。APK 的 `versionName` 使用 `X.Y.Z`，每次发布时递增 `versionCode`。GitHub Actions 在分支和拉取请求上运行测试与构建。推送版本标签时，工作流会校验版本，并把 APK 发布到同名的 GitHub Release。配置了正式签名密钥时使用该密钥，未配置时生成标明 `-debug.apk` 的安装包。
 
-需要本地签名时，先运行 `./gradlew :app:assembleRelease`，再使用原有发布密钥运行 `bash scripts/sign-apk.sh v0.0.2`。签名信息通过环境变量提供。
+需要本地签名时，先运行 `./gradlew :app:assembleRelease`，再使用原有发布密钥运行 `bash scripts/sign-apk.sh v0.0.3`。签名信息通过环境变量提供。
 
 ### 模块结构
 

@@ -32,3 +32,61 @@ jobs:
             build_args+=("-PreleaseTag=$GITHUB_REF_NAME")
           fi
           ./gradlew "${build_args[@]}"
+
+      - name: Prepare APK for the version tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" && -z "$ANDROID_KEYSTORE_PASSWORD" && -z "$ANDROID_KEY_ALIAS" && -z "$ANDROID_KEY_PASSWORD" ]]; then
+            ./gradlew --no-daemon "-PreleaseTag=$GITHUB_REF_NAME" :app:assembleDebug
+            apk=app/build/outputs/apk/debug/app-debug.apk
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+            mkdir -p app/build/release-artifacts
+            cp -- "$apk" "app/build/release-artifacts/yixin-android-${GITHUB_REF_NAME#v}-debug.apk"
+          else
+            bash scripts/sign-apk.sh "$GITHUB_REF_NAME"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: android-release-apk
+          path: app/build/release-artifacts/*.apk
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-release-apk
+          path: release
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          apks=(release/*.apk)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo 'Expected exactly one release APK.' >&2
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/release-assets"; then
+            apk_name=$(basename "${apks[0]}")
+            if ! grep -Fxq -- "$apk_name" "$RUNNER_TEMP/release-assets"; then
+              gh release upload "$GITHUB_REF_NAME" "${apks[0]}"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" "${apks[0]}" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
