@@ -26,7 +26,18 @@ internal class DavFailure(val status: Int, message: String) : IOException(messag
 
 internal data class RemoteTodo(val url: String, val etag: String?, val todo: CalendarTodo)
 
-internal data class RemoteListing(val tasks: Map<String, RemoteTodo>, val skipped: Int)
+internal data class RemoteListing(
+    val tasks: Map<String, RemoteTodo>,
+    val skipped: Int,
+    val unchanged: Set<String>,
+    val otherComponents: Set<String>,
+    val removed: Set<String>,
+    val token: String?,
+) {
+    val hasEntries: Boolean
+        get() = tasks.isNotEmpty() || unchanged.isNotEmpty() || otherComponents.isNotEmpty() ||
+            removed.isNotEmpty() || skipped != 0
+}
 
 private const val DAV = "DAV:"
 private const val CALDAV = "urn:ietf:params:xml:ns:caldav"
@@ -34,11 +45,19 @@ private const val MAX_BYTES = 16L * 1024 * 1024
 private val xml = "application/xml; charset=utf-8".toMediaType()
 private val ical = "text/calendar; charset=utf-8".toMediaType()
 private val properties = """<D:prop><D:resourcetype/><D:displayname/><D:current-user-principal/><C:calendar-home-set/><C:supported-calendar-component-set/></D:prop>"""
-private val query = """
+private fun calendarQuery(includeData: Boolean) = """
     <C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-      <D:prop><D:getetag/><C:calendar-data/></D:prop>
+      <D:prop><D:getetag/>${calendarDataProperty(includeData)}</D:prop>
       <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VTODO"/></C:comp-filter></C:filter>
     </C:calendar-query>
+""".trimIndent()
+private fun calendarDataProperty(includeData: Boolean) = if (includeData) "<C:calendar-data/>" else ""
+private fun syncQuery(token: String?, includeData: Boolean) = """
+    <D:sync-collection xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+      <D:sync-token>${token.orEmpty().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</D:sync-token>
+      <D:sync-level>1</D:sync-level>
+      <D:prop><D:getetag/>${calendarDataProperty(includeData)}</D:prop>
+    </D:sync-collection>
 """.trimIndent()
 
 internal class CalDavClient(
@@ -87,57 +106,113 @@ internal class CalDavClient(
         return lists.entries.filter { it.supportsTodos() }.map { it.collection(lists.url) }.distinctBy(CalDavCollection::url)
     }
 
-    suspend fun list(collection: String, now: Long): RemoteListing = withContext(Dispatchers.IO) {
+    suspend fun list(collection: String, now: Long, knownEtags: Map<String, String>? = null): RemoteListing = withContext(Dispatchers.IO) {
         val url = resolve(endpoint, collection)
-        val response = call("REPORT", url, query, xml, "Depth" to "1")
-        val entries = multistatus(response)
+        val response = call("REPORT", url, calendarQuery(knownEtags == null), xml, "Depth" to "1")
+        val entries = multistatus(response).entries.map { resolve(response.url, it.href) to it }
+        readListing(url, entries, knownEtags.orEmpty(), null, now)
+    }
+
+    // An empty token starts a snapshot. A nonempty token reports only changes since that snapshot.
+    suspend fun changes(
+        collection: String,
+        token: String?,
+        now: Long,
+        knownEtags: Map<String, String> = emptyMap(),
+        includeData: Boolean = false,
+    ): RemoteListing? = withContext(Dispatchers.IO) {
+        val url = resolve(endpoint, collection)
+        val entries = linkedMapOf<HttpUrl, DavEntry>()
+        val seenTokens = hashSetOf(token)
+        var nextToken = token
+        var reportSize = 0L
+        repeat(64) {
+            val response = call("REPORT", url, syncQuery(nextToken, includeData), xml, "Depth" to "0")
+            if (response.status in setOf(400, 403, 405, 409, 412, 415, 422, 501)) return@withContext null
+            reportSize += response.body.length
+            if (reportSize > MAX_BYTES) return@withContext null
+            val report = multistatus(response)
+            val following = report.token ?: return@withContext null
+            var partial = false
+            for (entry in report.entries) {
+                val href = resolve(response.url, entry.href)
+                if (entry.status == 507 && href.isSameCollection(url)) partial = true
+                else entries[href] = entry
+            }
+            if (!partial) return@withContext readListing(url, entries.toList(), knownEtags, following, now)
+            if (!seenTokens.add(following)) return@withContext null
+            nextToken = following
+        }
+        null
+    }
+
+    private fun readListing(
+        url: HttpUrl,
+        entries: List<Pair<HttpUrl, DavEntry>>,
+        knownEtags: Map<String, String>,
+        token: String?,
+        now: Long,
+    ): RemoteListing {
         val todos = linkedMapOf<String, RemoteTodo>()
+        val unchanged = mutableSetOf<String>()
+        val otherComponents = mutableSetOf<String>()
+        val removed = mutableSetOf<String>()
         var skipped = 0
-        for (entry in entries) {
-            val href = resolve(response.url, entry.href)
+        for ((href, entry) in entries) {
+            if (token != null && (entry.status == 404 || entry.status == 410) && !href.isSameCollection(url)) {
+                checkChild(url, href)
+                removed.add(href.toString())
+                continue
+            }
             if (entry.status != null && entry.status !in 200..299) {
-                // A partial report is unsafe to use for removal.
                 skipped++
                 continue
             }
-            if (href.encodedPath.trimEnd('/') == url.encodedPath.trimEnd('/') || entry.isCollection()) continue
+            if (href.isSameCollection(url) || entry.isCollection()) continue
             checkChild(url, href)
+            val etag = strongEtag(entry.property(DAV, "getetag")?.textContent)
+            if (etag != null && etag == knownEtags[href.toString()]) {
+                unchanged.add(href.toString())
+                continue
+            }
             val data = entry.property(CALDAV, "calendar-data")?.textContent
             val parsed = try {
-                if (data == null) {
-                    val resource = call("GET", href)
-                    if (resource.status == 404 || resource.status == 410) null
-                    else {
-                        requireStatus(resource, 200)
-                        checkChild(url, resource.url)
-                        parseTask(resource.url, resource.etag, resource.body, now)
-                    }
-                } else parseTask(href, entry.property(DAV, "getetag")?.textContent, data, now)
+                val resource = if (data == null) getResource(url, href) else DavResponse(href, 200, etag, data)
+                if (resource == null) {
+                    skipped++
+                    continue
+                }
+                parseTask(resource.url, resource.etag, resource.body, now)
             } catch (error: DavFailure) {
                 if (error.status != 0) throw error
-                null
+                skipped++
+                continue
             }
             if (parsed == null) {
-                // An unexpected event is harmless, but the same path may have belonged to a task.
-                skipped++
+                otherComponents.add(href.toString())
                 continue
             }
             if (todos.putIfAbsent(parsed.todo.uid, parsed) != null) {
                 throw DavFailure(0, "服务端在同一列表中返回了重复的任务 UID。")
             }
         }
-        RemoteListing(todos, skipped)
+        return RemoteListing(todos, skipped, unchanged, otherComponents, removed, token)
     }
 
     suspend fun fetch(collection: String, href: String, now: Long): RemoteTodo? = withContext(Dispatchers.IO) {
         val url = resolve(endpoint, href)
-        checkChild(resolve(endpoint, collection), url)
-        val response = call("GET", url)
-        if (response.status == 404 || response.status == 410) return@withContext null
-        requireStatus(response, 200)
-        checkChild(resolve(endpoint, collection), response.url)
+        val response = getResource(resolve(endpoint, collection), url) ?: return@withContext null
         parseTask(response.url, response.etag, response.body, now)
             ?: throw DavFailure(0, "服务端资源已变更为其他日历类型。")
+    }
+
+    private fun getResource(collection: HttpUrl, href: HttpUrl): DavResponse? {
+        checkChild(collection, href)
+        val response = call("GET", href)
+        if (response.status == 404 || response.status == 410) return null
+        requireStatus(response, 200)
+        checkChild(collection, response.url)
+        return response
     }
 
     suspend fun put(collection: String, href: String, etag: String?, content: String): Int =
@@ -180,7 +255,7 @@ internal class CalDavClient(
     private fun propfind(url: HttpUrl, depth: String): DavProperties {
         val request = """<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$properties</D:propfind>"""
         val response = call("PROPFIND", url, request, xml, "Depth" to depth)
-        return DavProperties(response.url, multistatus(response))
+        return DavProperties(response.url, multistatus(response).entries)
     }
 
     private fun resolve(base: HttpUrl, href: String): HttpUrl {
@@ -221,7 +296,7 @@ internal class CalDavClient(
         throw DavFailure(0, "CalDAV 重定向次数过多。")
     }
 
-    private fun multistatus(response: DavResponse): List<DavEntry> {
+    private fun multistatus(response: DavResponse): DavMultiStatus {
         requireStatus(response, 207)
         return try {
             parseMultiStatus(response.body)
@@ -252,6 +327,7 @@ internal class CalDavClient(
 internal fun strongEtag(value: String?) = value?.trim()?.takeIf { it.length > 2 && it.startsWith('"') && it.endsWith('"') }
 
 private fun sameOrigin(a: HttpUrl, b: HttpUrl) = a.scheme == b.scheme && a.host == b.host && a.port == b.port
+private fun HttpUrl.isSameCollection(other: HttpUrl) = encodedPath.trimEnd('/') == other.encodedPath.trimEnd('/')
 private data class DavResponse(val url: HttpUrl, val status: Int, val etag: String?, val body: String)
 private data class DavProperties(val url: HttpUrl, val entries: List<DavEntry>)
 
@@ -278,7 +354,9 @@ internal data class DavEntry(val href: String, val status: Int?, private val pro
     }
 }
 
-internal fun parseMultiStatus(body: String): List<DavEntry> {
+internal data class DavMultiStatus(val entries: List<DavEntry>, val token: String?)
+
+internal fun parseMultiStatus(body: String): DavMultiStatus {
     require("<!DOCTYPE" !in body)
     val factory = DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = true
@@ -288,7 +366,7 @@ internal fun parseMultiStatus(body: String): List<DavEntry> {
     val root = builder.parse(InputSource(StringReader(body))).documentElement
     require(root.namespaceURI == DAV && root.localName == "multistatus")
     require(root.child(DAV, "error") == null) { "不完整的 CalDAV 响应。" }
-    return root.children().filter { it.namespaceURI == DAV && it.localName == "response" }.map { response ->
+    val entries = root.children().filter { it.namespaceURI == DAV && it.localName == "response" }.map { response ->
         val href = response.child(DAV, "href")?.textContent?.trim()?.takeIf(String::isNotEmpty) ?: error("空 CalDAV 地址。")
         val status = response.child(DAV, "status")?.textContent?.statusCode()
         val props = response.children().filter { it.namespaceURI == DAV && it.localName == "propstat" }.flatMap { propstat ->
@@ -299,6 +377,8 @@ internal fun parseMultiStatus(body: String): List<DavEntry> {
         require(status != null || response.child(DAV, "propstat") != null)
         DavEntry(href, status, props)
     }
+    val token = root.child(DAV, "sync-token")?.textContent?.trim()?.takeIf(String::isNotEmpty)
+    return DavMultiStatus(entries, token)
 }
 
 private fun String.statusCode() = trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()

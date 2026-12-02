@@ -76,7 +76,7 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
         active = connection
         connecting = null
         status.value = connection.status().copy(busy = true)
-        sync(connection)
+        sync(connection, forceFull = true)
     }
 
     suspend fun cancelDiscovery() = mutex.withLock {
@@ -94,7 +94,7 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
     suspend fun refresh(manual: Boolean = false) = mutex.withLock {
         val session = active ?: return@withLock
         if (!manual && android.os.SystemClock.elapsedRealtime() < retryAt) return@withLock
-        execute { sync(session) }
+        execute { sync(session, forceFull = manual) }
     }
 
     suspend fun resolve(conflict: CalDavConflict, useLocal: Boolean) = operation {
@@ -105,8 +105,8 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
         sync(session)
     }
 
-    private suspend fun sync(session: SavedConnection) {
-        val result = session.engine().run()
+    private suspend fun sync(session: SavedConnection, forceFull: Boolean = false) {
+        val result = session.engine().run(forceFull)
         retryDelay = 0
         retryAt = 0
         status.value = status.value.copy(

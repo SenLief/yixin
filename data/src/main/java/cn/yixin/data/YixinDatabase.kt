@@ -94,7 +94,12 @@ internal data class CalDavBinding(
     val deleting: Boolean = false,
 )
 
-internal data class CalDavLocation(val uid: String, val href: String)
+@Entity(tableName = "caldav_cursors")
+internal data class CalDavCursor(
+    @PrimaryKey val scope: String,
+    val token: String?,
+    val checkedAt: Long,
+)
 
 @Dao
 internal interface DeckDao {
@@ -116,17 +121,18 @@ internal interface DeckDao {
     @Query("SELECT * FROM focus_progress ORDER BY taskId")
     suspend fun progress(): List<ProgressRow>
 
-    @Query("SELECT uid, href FROM caldav_tasks WHERE scope = :scope AND href IS NOT NULL")
-    suspend fun bindingLocations(scope: String): List<CalDavLocation>
-
     @Query("SELECT * FROM caldav_tasks WHERE scope = :scope")
     suspend fun bindings(scope: String): List<CalDavBinding>
+
+    @Query("SELECT * FROM caldav_cursors WHERE scope = :scope")
+    suspend fun cursor(scope: String): CalDavCursor?
 
     @Query("SELECT * FROM caldav_tasks WHERE taskId = :id")
     suspend fun binding(id: String): CalDavBinding?
 
     @Upsert suspend fun putBinding(binding: CalDavBinding)
     @Upsert suspend fun putBindings(bindings: List<CalDavBinding>)
+    @Upsert suspend fun putCursor(cursor: CalDavCursor)
 
     @Query("DELETE FROM caldav_tasks WHERE taskId IN (:ids)")
     suspend fun removeBindings(ids: List<String>)
@@ -154,8 +160,11 @@ internal interface DeckDao {
 }
 
 @Database(
-    entities = [CategoryRow::class, TaskRow::class, OrderRow::class, DeviceRow::class, ProgressRow::class, CalDavBinding::class],
-    version = 2,
+    entities = [
+        CategoryRow::class, TaskRow::class, OrderRow::class, DeviceRow::class, ProgressRow::class,
+        CalDavBinding::class, CalDavCursor::class,
+    ],
+    version = 3,
     exportSchema = true,
 )
 internal abstract class YixinDatabase : RoomDatabase() {

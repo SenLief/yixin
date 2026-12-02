@@ -349,14 +349,14 @@ class YixinFlowTest {
         val first = "横向滑动测试第一张 $suffix"
         val second = "横向滑动测试第二张 $suffix"
         await("卡片叠")
-        for (title in listOf(first, second)) {
-            openNewTask()
-            ui.onNodeWithContentDescription("这一件，想做什么？").performTextInput(title)
-            submitNew()
-            await("卡片叠")
+        val (firstId, secondId) = listOf(first, second).map { title ->
+            val editor = Screen.Editor(null)
+            ui.runOnIdle { model.open(editor) }
+            ui.waitUntil(8_000) { model.screens.value.last() == editor }
+            ui.runOnIdle { model.save(editor, Draft(title)) }
+            awaitHome()
+            checkNotNull(model.state.value?.tasks?.single { it.title == title }?.id)
         }
-        val firstId = checkNotNull(model.state.value?.tasks?.find { it.title == first }?.id)
-        val secondId = checkNotNull(model.state.value?.tasks?.find { it.title == second }?.id)
         ui.runOnIdle { model.select(firstId) }
         await(first)
         val card = ui.onNodeWithTag("deck-gesture-area")

@@ -27,7 +27,7 @@ class RoomDeckRepository internal constructor(
 ) : Repository, AutoCloseable {
     constructor(context: Context, databaseName: String = "yixin.db", newId: () -> String) : this(
         Room.databaseBuilder(context.applicationContext, YixinDatabase::class.java, databaseName)
-            .addMigrations(caldavMigration).build(),
+            .addMigrations(caldavMigration, caldavCursorMigration).build(),
         newId,
     )
 
@@ -72,7 +72,10 @@ class RoomDeckRepository internal constructor(
         deck.withoutTask(id) to Unit
     }
 
-    internal suspend fun bindingLocations(scope: String) = dao.bindingLocations(scope)
+    internal suspend fun syncSnapshot(scope: String) = locked { deck ->
+        // The repository mutex already keeps these reads consistent with all local writes.
+        CalDavSnapshot(deck, dao.bindings(scope), dao.cursor(scope))
+    }
 
     internal suspend fun <T> syncChange(transform: suspend DeckDao.(DeckState) -> Pair<DeckState, T>): T =
         locked { previous -> commit(previous) { transform(previous) } }
@@ -94,6 +97,8 @@ class RoomDeckRepository internal constructor(
 
     override fun close() = database.close()
 }
+
+internal data class CalDavSnapshot(val deck: DeckState, val bindings: List<CalDavBinding>, val cursor: CalDavCursor?)
 
 private suspend fun DeckDao.read(device: DeviceRow) = DeckState(
     datasetId = device.datasetId,
@@ -190,6 +195,15 @@ internal val caldavMigration = object : Migration(1, 2) {
                 `sent_completed` INTEGER, PRIMARY KEY(`taskId`))""".trimIndent(),
         )
         db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_caldav_tasks_scope_uid` ON `caldav_tasks` (`scope`, `uid`)")
+    }
+}
+
+internal val caldavCursorMigration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `caldav_cursors` (`scope` TEXT NOT NULL, `token` TEXT, " +
+                "`checkedAt` INTEGER NOT NULL, PRIMARY KEY(`scope`))",
+        )
     }
 }
 

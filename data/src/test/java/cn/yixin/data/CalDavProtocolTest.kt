@@ -181,6 +181,39 @@ class CalDavProtocolTest {
         assertEquals(fields, CalendarTodo.parse(serverCalendar, at)?.fields)
     }
 
+    @Test fun followsContinuationTokensAndKeepsExplicitDeletions() = runBlocking {
+        val collection = "https://todo.example.test/dav/list/"
+        val raw = CalendarTodo.create("changed", baseline, at, at)
+        var reports = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("REPORT", request.method)
+            val body = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
+            val xml = if (++reports == 1) {
+                assertTrue(body.contains("<D:sync-token>urn:test:initial</D:sync-token>"))
+                """<D:response><D:href>/dav/list/removed.ics</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>
+                    <D:response><D:href>/dav/list/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>
+                    <D:sync-token>urn:test:next&amp;page</D:sync-token>"""
+            } else {
+                assertTrue(body.contains("<D:sync-token>urn:test:next&amp;page</D:sync-token>"))
+                """<D:response><D:href>/dav/list/changed.ics</D:href><D:propstat>
+                   <D:prop><D:getetag>"1"</D:getetag><C:calendar-data><![CDATA[$raw]]></C:calendar-data></D:prop>
+                   <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                   <D:sync-token>urn:test:final</D:sync-token>"""
+            }
+            val report = """<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$xml</D:multistatus>"""
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK")
+                .code(207).body(report.toResponseBody()).build()
+        }.build()
+        val client = CalDavClient(CalDavClient.credentials(collection, "user", "secret"), http)
+        val delta = checkNotNull(client.changes(collection, "urn:test:initial", at))
+        assertEquals(2, reports)
+        assertEquals("urn:test:final", delta.token)
+        assertEquals(0, delta.skipped)
+        assertEquals(setOf("${collection}removed.ics"), delta.removed)
+        assertEquals(baseline, delta.tasks.getValue("changed").todo.fields)
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun rejectsXmlDocumentType() {
         parseMultiStatus("""<!DOCTYPE D:multistatus SYSTEM "file:///etc/hosts"><D:multistatus xmlns:D="DAV:"/>""")

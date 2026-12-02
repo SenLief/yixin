@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface Screen {
     data object Home : Screen
@@ -118,12 +119,6 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch {
-            for (ignored in syncRequests) {
-                delay(1_200)
-                refreshCalDavInForeground()
-            }
-        }
-        viewModelScope.launch {
             state.collect { deck ->
                 if (deck != null) {
                     val taskId = when (val top = pages.value.last()) {
@@ -177,9 +172,21 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
         if (foreground) return
         foreground = true
         foregroundSync = viewModelScope.launch {
+            var interval = 60_000L
+            syncRequests.tryReceive()
+            refreshCalDavInForeground()
             while (true) {
-                refreshCalDavInForeground()
-                delay(45_000)
+                val requested = withTimeoutOrNull(interval) { syncRequests.receive() } != null
+                if (requested) {
+                    delay(1_200)
+                    syncRequests.tryReceive()
+                    // Let a write already started in the foreground finish when the app is hidden.
+                    viewModelScope.launch { refreshCalDavInForeground() }.join()
+                    interval = 60_000L
+                } else {
+                    refreshCalDavInForeground()
+                    interval = 120_000L
+                }
             }
         }
     }

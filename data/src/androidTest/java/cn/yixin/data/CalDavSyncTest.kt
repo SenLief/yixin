@@ -1,5 +1,7 @@
 package cn.yixin.data
 
+import androidx.room.Room
+import androidx.room.RoomDatabase
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -10,6 +12,8 @@ import cn.yixin.core.restore
 import cn.yixin.core.togglePin
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executor
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -40,12 +44,17 @@ class CalDavSyncTest {
                 db.execSQL("INSERT INTO manual_order VALUES ('existing',0)")
                 db.execSQL("INSERT INTO device_state VALUES (0,'existing-deck','existing',NULL,1,'sage','manual','stamp','cards','countdown',25,'quiet',0)")
             }
-            migration.runMigrationsAndValidate(name, 2, true, caldavMigration).close()
+            migration.runMigrationsAndValidate(name, 2, true, caldavMigration).use { db ->
+                db.execSQL("INSERT INTO caldav_tasks (taskId, scope, uid, deleting) VALUES ('existing', 'scope', 'pending', 0)")
+            }
+            migration.runMigrationsAndValidate(name, 3, true, caldavCursorMigration).close()
             RoomDeckRepository(context, name) { "unused" }.use { repo ->
                 repo.open()
                 assertEquals("existing-deck", repo.state.value?.datasetId)
                 assertEquals("已有任务", repo.state.value?.task("existing")?.title)
-                assertTrue(repo.syncChange { it to bindings("scope").isEmpty() })
+                val snapshot = repo.syncSnapshot("scope")
+                assertEquals("pending", snapshot.bindings.single().uid)
+                assertNull(snapshot.cursor)
             }
         } finally {
             context.deleteDatabase(name)
@@ -127,11 +136,114 @@ class CalDavSyncTest {
         Unit
     }
 
-    private inner class TestDav {
+    @Test fun keepsCursorAcrossRestartAndWritesChangesWithAnEmptyDelta() = runBlocking {
+        val name = "${UUID.randomUUID()}.db"
+        val server = TestDav(supportsDelta = true)
+        server.replace("one", SyncFields("第一项", "", null, null))
+        server.replace("two", SyncFields("第二项", "", null, null))
+        try {
+            RoomDeckRepository(context, name) { "dataset" }.use { repo ->
+                repo.open()
+                server.engine(repo).run()
+                assertNotNull(repo.syncSnapshot("scope").cursor?.token)
+            }
+            val statements = ConcurrentLinkedQueue<String>()
+            val database = Room.databaseBuilder(context, YixinDatabase::class.java, name)
+                .setQueryCallback(object : RoomDatabase.QueryCallback {
+                    override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
+                        statements.add(sqlQuery)
+                    }
+                }, Executor { it.run() })
+                .build()
+            RoomDeckRepository(database) { "unused" }.use { repo ->
+                repo.open()
+                val sync = server.engine(repo)
+                server.requests.clear()
+                statements.clear()
+                sync.run()
+                assertEquals(listOf("sync-collection"), server.requests)
+                assertEquals(1, statements.count { "FROM caldav_tasks" in it })
+                assertEquals(1, statements.count { "FROM caldav_cursors" in it })
+                assertTrue(statements.none { it.startsWith("BEGIN") })
+                assertEquals(2, repo.state.value?.tasks?.size)
+
+                server.replace("one", server.fields("one").copy(completed = at + 1_000))
+                server.requests.clear()
+                sync.run()
+                assertEquals(listOf("sync-collection", "GET one.ics"), server.requests)
+                val one = checkNotNull(repo.state.value).tasks.first { it.title == "第一项" }
+                assertNotNull(one.completedAt)
+
+                repo.change { it.restore(one.id, at + 2_000) }
+                sync.run()
+                assertNull(server.fields("one").completed)
+
+                server.resources.remove("two.ics")
+                sync.run()
+                assertEquals(listOf(one.id), repo.state.value?.tasks?.map { it.id })
+
+                repo.addTask("new", Draft("增量检查期间新建"), at, "scope")
+                sync.run()
+                assertEquals("增量检查期间新建", server.fields("new").title)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
+    @Test fun recoversExpiredTokensAndFallsBackWhenAReportOmitsDeletions() = runBlocking {
+        val name = "${UUID.randomUUID()}.db"
+        val server = TestDav(supportsDelta = true)
+        server.replace("one", SyncFields("第一项", "", null, null))
+        server.replace("two", SyncFields("第二项", "", null, null))
+        try {
+            RoomDeckRepository(context, name) { "dataset" }.use { repo ->
+                repo.open()
+                val sync = server.engine(repo)
+                sync.run()
+
+                server.expireTokens()
+                server.replace("one", server.fields("one").copy(title = "远端改动"))
+                server.requests.clear()
+                sync.run()
+                assertEquals(listOf("sync-collection", "sync-collection", "GET one.ics"), server.requests)
+                assertTrue(checkNotNull(repo.state.value).tasks.any { it.title == "远端改动" })
+
+                server.repeatsSnapshots = true
+                server.resources.remove("two.ics")
+                server.requests.clear()
+                sync.run()
+                assertEquals(listOf("sync-collection", "calendar-query", "GET two.ics"), server.requests)
+                assertNull(repo.syncSnapshot("scope").cursor?.token)
+                assertEquals(listOf("远端改动"), repo.state.value?.tasks?.map { it.title })
+                server.requests.clear()
+                sync.run()
+                assertEquals(listOf("calendar-query"), server.requests)
+
+                server.replace("one", server.fields("one").copy(title = "版本变了"))
+                server.requests.clear()
+                sync.run()
+                assertEquals(listOf("calendar-query", "GET one.ics"), server.requests)
+                assertTrue(checkNotNull(repo.state.value).tasks.any { it.title == "版本变了" })
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
+    private inner class TestDav(private val supportsDelta: Boolean = false) {
         private val list = CalDavCollection("https://test.example/dav/projects/1/", "测试项目")
         private var version = 1
+        private var revision = 1
+        private val snapshots = linkedMapOf<String, Map<String, String>>()
         val resources = linkedMapOf<String, Pair<String, String>>()
+        val requests = mutableListOf<String>()
         var loseNextResponse = false
+        var repeatsSnapshots = false
+
+        fun expireTokens() = snapshots.clear()
 
         fun fields(uid: String) = checkNotNull(CalendarTodo.parse(resources.getValue("$uid.ics").second, at)).fields
 
@@ -145,15 +257,29 @@ class CalDavSyncTest {
                 val path = request.url.pathSegments.last()
                 val existing = resources[path]
                 val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Status")
+                if (request.method != "REPORT") requests.add("${request.method} $path")
                 var body = ""
                 val code = when (request.method) {
                     "REPORT" -> {
-                        body = "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">" +
-                            resources.entries.joinToString("") { (name, value) ->
-                                """<D:response><D:href>/dav/projects/1/$name</D:href><D:propstat>
-                                    <D:prop><D:getetag>${value.first}</D:getetag><C:calendar-data><![CDATA[${value.second}]]></C:calendar-data></D:prop>
-                                    <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"""
-                            } + "</D:multistatus>"
+                        val query = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
+                        val isDelta = "<D:sync-collection" in query
+                        requests.add(if (isDelta) "sync-collection" else "calendar-query")
+                        if (isDelta && !supportsDelta) {
+                            return@addInterceptor response.code(405).body("".toResponseBody()).build()
+                        }
+                        val priorToken = Regex("<D:sync-token>(.*?)</D:sync-token>").find(query)
+                            ?.groupValues?.get(1)?.takeIf(String::isNotEmpty)
+                        if (priorToken != null && priorToken !in snapshots) {
+                            return@addInterceptor response.code(403).body("".toResponseBody()).build()
+                        }
+                        val previous = if (repeatsSnapshots) emptyMap() else snapshots[priorToken].orEmpty()
+                        val current = resources.mapValues { it.value.first }
+                        val token = if (isDelta) {
+                            priorToken?.takeIf { repeatsSnapshots }
+                                ?: snapshots.entries.lastOrNull()?.takeIf { it.value == current }?.key
+                                ?: "urn:test:${revision++}".also { snapshots[it] = current }
+                        } else null
+                        body = report(query, previous, token)
                         207
                     }
                     "GET" -> if (existing == null) 404 else {
@@ -183,6 +309,22 @@ class CalDavSyncTest {
             }.build()
             val client = CalDavClient(CalDavClient.credentials(list.url, "tester", "secret"), http)
             return CalDavSync(repo, client, list, "scope") { at }
+        }
+
+        private fun report(query: String, previous: Map<String, String>, token: String?) = buildString {
+            append("""<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">""")
+            for ((name, value) in resources) {
+                if (previous[name] == value.first) continue
+                val data = if ("<C:calendar-data/>" in query) "<C:calendar-data><![CDATA[${value.second}]]></C:calendar-data>" else ""
+                append("""<D:response><D:href>/dav/projects/1/$name</D:href><D:propstat>
+                    <D:prop><D:getetag>${value.first}</D:getetag>$data</D:prop>
+                    <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""")
+            }
+            for (name in previous.keys - resources.keys) {
+                append("""<D:response><D:href>/dav/projects/1/$name</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""")
+            }
+            if (token != null) append("<D:sync-token>$token</D:sync-token>")
+            append("</D:multistatus>")
         }
 
         private fun etag() = "\"v${version++}\""

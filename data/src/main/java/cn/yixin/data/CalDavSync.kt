@@ -29,6 +29,7 @@ internal data class SyncResult(val conflicts: List<CalDavConflict>, val issue: S
 
 private data class SyncWork(val row: CalDavBinding, val local: Task?, val remote: RemoteTodo?)
 private data class SyncPlan(val work: List<SyncWork>, val conflicts: List<CalDavConflict>)
+private const val FULL_CHECK_INTERVAL_MS = 15 * 60_000L
 
 internal class CalDavSync(
     private val repo: RoomDeckRepository,
@@ -37,22 +38,73 @@ internal class CalDavSync(
     private val scope: String,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    suspend fun run(): SyncResult {
+    suspend fun run(forceFull: Boolean = false): SyncResult {
         val now = clock()
-        val listing = client.list(collection.url, now)
-        val tasks = listing.tasks.toMutableMap()
-        val confirmedRemoved = mutableSetOf<String>()
-        // A successful REPORT can still omit a task on some servers. Verify its last known URI.
-        if (listing.skipped == 0) {
-            for (binding in repo.bindingLocations(scope)) {
-                if (binding.uid in tasks) continue
-                val entry = client.fetch(collection.url, binding.href, now)
-                if (entry?.todo?.uid == binding.uid) tasks[binding.uid] = entry
-                else confirmedRemoved.add(binding.uid)
+        val snapshot = repo.syncSnapshot(scope)
+        val cursor = snapshot.cursor
+        // Periodically reread contents because some servers use second-resolution ETags.
+        val fullCheck = forceFull || cursor == null || now < cursor.checkedAt || now - cursor.checkedAt >= FULL_CHECK_INTERVAL_MS
+        val token = cursor?.token.takeUnless { fullCheck }
+        val localTasks = snapshot.deck.tasks.associateBy(Task::id)
+        val pending = hashSetOf<String>()
+        val knownEtags = mutableMapOf<String, String>()
+        var hasPendingCreate = false
+        for (row in snapshot.bindings) {
+            val local = localTasks[row.taskId]
+            if (row.base == null && !row.deleting && local != null) hasPendingCreate = true
+            if (row.sent != null || row.deleting || row.base == null || local == null || !local.syncFields().sameAs(row.base)) {
+                pending.add(row.taskId)
+            } else if (row.href != null && row.etag != null) {
+                knownEtags[row.href] = row.etag
             }
         }
-        val plan = reconcile(tasks, confirmedRemoved, now)
-        var issue = if (listing.skipped == 0) null else "有 ${listing.skipped} 项服务端数据无法确认，已保留相关本机任务。"
+
+        val changes = token?.let { client.changes(collection.url, it, now, knownEtags) }
+        // Some servers return all live resources for an unchanged token, without deletion entries.
+        val repeatsSnapshot = changes?.let { it.token == token && it.hasEntries } == true
+        val delta = changes.takeUnless { repeatsSnapshot }
+        val listing = delta ?: run {
+            val etags = knownEtags.takeUnless { fullCheck }
+            val fresh = if (fullCheck || (token != null && !repeatsSnapshot)) {
+                client.changes(collection.url, null, now, etags.orEmpty(), includeData = fullCheck)
+            } else null
+            // A server that rejects and then reissues the same token cannot use it for this interval.
+            fresh?.let { it.copy(token = it.token.takeUnless { value -> value == token }) }
+                ?: client.list(collection.url, now, etags)
+        }
+        val tasks = listing.tasks.toMutableMap()
+        val confirmedRemoved = mutableSetOf<String>()
+        var skipped = listing.skipped
+        for (binding in snapshot.bindings) {
+            val href = binding.href ?: continue
+            if (binding.uid in tasks || href in listing.unchanged) continue
+            if (href in listing.otherComponents) {
+                skipped++
+                continue
+            }
+            // A snapshot may omit an existing task. A delta may omit a locally edited task.
+            if (delta == null || href in listing.removed || binding.taskId in pending) {
+                try {
+                    val entry = client.fetch(collection.url, href, now)
+                    if (entry?.todo?.uid == binding.uid) tasks[binding.uid] = entry
+                    else confirmedRemoved.add(binding.uid)
+                } catch (error: DavFailure) {
+                    if (error.status != 0) throw error
+                    skipped++
+                }
+            }
+        }
+        var issue = if (skipped == 0) null else "有 ${skipped} 项服务端数据无法确认，已保留相关本机任务。"
+        val missing = if (skipped == 0) confirmedRemoved else emptySet()
+        val nextCursor = if (skipped == 0) {
+            CalDavCursor(scope, listing.token, if (fullCheck) now else checkNotNull(cursor).checkedAt)
+                .takeUnless { it == cursor }
+        } else null
+        if (tasks.isEmpty() && missing.isEmpty() && nextCursor == null && !hasPendingCreate &&
+            repo.state.value === snapshot.deck
+        ) return SyncResult(emptyList(), issue)
+
+        val plan = reconcile(tasks, missing, now, nextCursor)
         for (item in plan.work) {
             try {
                 upload(item)
@@ -64,7 +116,12 @@ internal class CalDavSync(
         return SyncResult(plan.conflicts, issue)
     }
 
-    private suspend fun reconcile(tasks: Map<String, RemoteTodo>, missing: Set<String>, now: Long): SyncPlan =
+    private suspend fun reconcile(
+        tasks: Map<String, RemoteTodo>,
+        missing: Set<String>,
+        now: Long,
+        cursor: CalDavCursor?,
+    ): SyncPlan =
         repo.syncChange { deck ->
             var next = deck
             val bindings = bindings(scope)
@@ -95,7 +152,7 @@ internal class CalDavSync(
                 val row = if (submitted != null) initial.committed(remote) else initial
                 if (submitted != null && local != null) {
                     val latest = mergeFields(submitted, local.syncFields(), remote.todo.fields, preferLocal = true).fields
-                    next = next.applyFields(local.id, latest, now)
+                    next = next.applyFields(local, latest, now)
                     local = next.task(local.id)
                 }
                 val base = row.base
@@ -128,7 +185,7 @@ internal class CalDavSync(
                     conflicts.add(conflict(initial, local, remote, ConflictKind.fields, merged.conflicts))
                     continue
                 }
-                next = next.applyFields(local.id, merged.fields, now)
+                next = next.applyFields(local, merged.fields, now)
                 row.committed(remote).takeUnless { it == initial }?.let(updates::add)
                 if (!merged.fields.sameAs(remote.todo.fields)) work.add(SyncWork(row, next.task(local.id), remote))
             }
@@ -140,6 +197,7 @@ internal class CalDavSync(
             next = next.withImportedTasks(imports)
             if (updates.isNotEmpty()) putBindings(updates)
             removals.chunked(SQLITE_BATCH_SIZE).forEach { removeBindings(it) }
+            if (cursor != null && conflicts.isEmpty()) putCursor(cursor)
             next to SyncPlan(work, conflicts)
         }
 
@@ -195,7 +253,7 @@ internal class CalDavSync(
             val latest = deck.task(row.taskId)
             val updated = if (latest == null) deck else {
                 val rebased = mergeFields(desired, latest.syncFields(), actual, preferLocal = true).fields
-                deck.applyFields(row.taskId, rebased, clock())
+                deck.applyFields(latest, rebased, clock())
             }
             putBinding(binding.committed(saved))
             updated to Unit
@@ -243,7 +301,7 @@ internal class CalDavSync(
                         fields.copy(completed = saved.todo.fields.completed)
                     } else fields
                     putBinding(row.committed(saved))
-                    deck.applyFields(id, resolved, now)
+                    deck.applyFields(local, resolved, now)
                 }
             }
             next to Unit
@@ -290,9 +348,9 @@ private fun RemoteTodo.toTask(id: String, now: Long): Task {
     )
 }
 
-private fun DeckState.applyFields(id: String, fields: SyncFields, now: Long): DeckState {
-    val previous = task(id) ?: return this
+private fun DeckState.applyFields(previous: Task, fields: SyncFields, now: Long): DeckState {
     if (previous.syncFields().sameAs(fields)) return this
+    val id = previous.id
     val transitioned = when {
         previous.completedAt == null && fields.completed != null -> complete(id, fields.completed)
         previous.completedAt != null && fields.completed == null -> restore(id, now)
