@@ -64,11 +64,11 @@ Room 和界面测试会写入测试数据，请使用专用模拟器或测试设
 
 ### 版本与 CI
 
-版本标签使用 `vX.Y.Z`，例如 `v0.0.5`。APK 的 `versionName` 使用 `X.Y.Z`，每次发布时递增 `versionCode`。GitHub Actions 在分支和拉取请求上运行测试与构建。推送版本标签时，工作流校验版本及固定发布证书，再把签名后的 APK 发布到同名的 GitHub Release。缺少发布密钥或签名证书不匹配时，发布构建会失败。
+版本标签使用 `vX.Y.Z`，例如 `v0.0.6`。APK 的 `versionName` 使用 `X.Y.Z`，每次发布时递增 `versionCode`。GitHub Actions 在分支和拉取请求上运行测试与构建。推送版本标签时，工作流校验版本及固定发布证书，再把签名后的 APK 发布到同名的 GitHub Release。缺少发布密钥或签名证书不匹配时，发布构建会失败。
 
 每次发布复用同一份 keystore，以支持覆盖更新。Actions 通过仓库 Secrets 读取 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和可选的 `ANDROID_KEY_PASSWORD`。仓库里的 `scripts/release-certificate.sha256` 只保存公开证书指纹。
 
-本地签名先运行 `./gradlew :app:assembleRelease`，再通过上述环境变量提供同一份发布密钥并运行 `bash scripts/sign-apk.sh v0.0.5`。
+本地签名先运行 `./gradlew :app:assembleRelease`，再通过上述环境变量提供同一份发布密钥并运行 `bash scripts/sign-apk.sh v0.0.6`。
 
 ### 模块结构
 
