@@ -34,6 +34,7 @@ class RoomDeckRepository internal constructor(
     private val dao = database.deck()
     private val mutex = Mutex()
     private val committed = MutableStateFlow<DeckState?>(null)
+    private var calDavMetadata: CalDavMetadata? = null
     override val state = committed.asStateFlow()
 
     override suspend fun open() {
@@ -73,12 +74,27 @@ class RoomDeckRepository internal constructor(
     }
 
     internal suspend fun syncSnapshot(scope: String) = locked { deck ->
-        // The repository mutex already keeps these reads consistent with all local writes.
-        CalDavSnapshot(deck, dao.bindings(scope), dao.cursor(scope))
+        val metadata = calDavMetadata?.takeIf { it.scope == scope }
+            ?: CalDavMetadata(scope, dao.bindings(scope), dao.cursor(scope)).also { calDavMetadata = it }
+        CalDavSnapshot(deck, metadata)
     }
 
     internal suspend fun <T> syncChange(transform: suspend DeckDao.(DeckState) -> Pair<DeckState, T>): T =
-        locked { previous -> commit(previous) { transform(previous) } }
+        locked { previous -> commitSync(previous) { transform(previous) } }
+
+    internal suspend fun <T> reconcileSync(
+        metadata: CalDavMetadata,
+        transform: suspend DeckDao.(DeckState, List<CalDavBinding>) -> Pair<DeckState, T>,
+    ): T = locked { previous ->
+        // A local write may have changed the bindings while the network request was in flight.
+        val bindings = if (calDavMetadata === metadata) metadata.bindings else dao.bindings(metadata.scope)
+        commitSync(previous) { transform(previous, bindings) }
+    }
+
+    private suspend fun <T> commitSync(previous: DeckState, transform: suspend DeckDao.() -> Pair<DeckState, T>): T {
+        calDavMetadata = null
+        return commit(previous, transform)
+    }
 
     private suspend fun <T> locked(action: suspend (DeckState) -> T): T = withContext(Dispatchers.Default) {
         mutex.withLock { action(checkNotNull(committed.value)) }
@@ -98,7 +114,8 @@ class RoomDeckRepository internal constructor(
     override fun close() = database.close()
 }
 
-internal data class CalDavSnapshot(val deck: DeckState, val bindings: List<CalDavBinding>, val cursor: CalDavCursor?)
+internal data class CalDavMetadata(val scope: String, val bindings: List<CalDavBinding>, val cursor: CalDavCursor?)
+internal data class CalDavSnapshot(val deck: DeckState, val metadata: CalDavMetadata)
 
 private suspend fun DeckDao.read(device: DeviceRow) = DeckState(
     datasetId = device.datasetId,

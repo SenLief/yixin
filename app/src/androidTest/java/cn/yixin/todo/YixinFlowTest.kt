@@ -208,6 +208,7 @@ class YixinFlowTest {
         click(otherMode.label)
         ui.waitUntil(8_000) { model.state.value?.preferences?.focusMode == otherMode }
         assertEquals(timer.base.mode, model.running.value?.base?.mode)
+        await(otherMode.label)
         ui.onNodeWithText(otherMode.label).performScrollTo().performClick()
         click(timer.base.mode.label)
         ui.onNodeWithText("横屏").performScrollTo().performClick()

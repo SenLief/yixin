@@ -80,7 +80,7 @@ internal fun CalDavSettings(model: YixinViewModel) {
             }
         }
         if (connected == null || configure) {
-            Text("填入服务提供的 CalDAV 地址。Vikunja 的地址和专用令牌可在其 CalDAV 设置中获取。")
+            Text("填入服务提供的 HTTPS CalDAV 地址，连接支持待办（VTODO）的列表。")
             OutlinedTextField(
                 endpoint, { endpoint = it; model.cancelCalDavDiscovery() }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("CalDAV 地址") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),

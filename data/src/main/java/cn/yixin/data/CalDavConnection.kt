@@ -63,7 +63,7 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
         status.value = status.value.copy(candidates = emptyList())
         val credentials = CalDavClient.credentials(endpoint, username, secret)
         val collections = CalDavClient(credentials).discover()
-        if (collections.isEmpty()) throw DavFailure(0, "没有找到支持待办任务（VTODO）的列表。")
+        if (collections.isEmpty()) throw DavFailure(0, "没有找到支持待办（VTODO）的列表。请检查服务是否提供待办同步。")
         connecting = credentials
         status.value = status.value.copy(candidates = collections)
     }

@@ -173,6 +173,84 @@ class CalDavProtocolTest {
         assertEquals(listOf(CalDavCollection("$origin/dav/projects/9/", "项目")), client.discover())
     }
 
+    @Test fun discoversAnICloudTaskListOnItsShardAndNormalizesResourceLinks() = runBlocking {
+        val endpoint = "https://caldav.icloud.com/"
+        val home = "https://p49-caldav.icloud.com/123/calendars/"
+        val collection = "${home}todos/"
+        val sharedHref = "${endpoint}123/calendars/todos/remote.ics"
+        val resourceHref = "${collection}remote.ics"
+        val raw = CalendarTodo.create("remote", baseline, at, at)
+        val calendarType = "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype>"
+        val requests = mutableListOf<String>()
+        val http = OkHttpClient.Builder().followRedirects(false).addInterceptor { chain ->
+            val request = chain.request()
+            val url = request.url.toString()
+            requests.add("${request.method} $url")
+            assertNotNull(request.header("Authorization"))
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK")
+            val body = when (url) {
+                endpoint -> dav("/", "<D:current-user-principal><D:href>/123/principal/</D:href></D:current-user-principal>")
+                "${endpoint}123/principal/" -> dav("/123/principal/", "<C:calendar-home-set><D:href>$home</D:href></C:calendar-home-set>")
+                home -> {
+                    assertEquals("1", request.header("Depth"))
+                    davReport(
+                        davEntry("${home}events/", "$calendarType<C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set>"),
+                        davEntry(collection, "$calendarType<D:displayname>待办</D:displayname><C:supported-calendar-component-set><C:comp name=\"VTODO\"/></C:supported-calendar-component-set>"),
+                    )
+                }
+                collection -> dav(sharedHref, "<D:getetag>&quot;1&quot;</D:getetag>")
+                resourceHref -> return@addInterceptor response.code(307).header("Location", sharedHref).body("".toResponseBody()).build()
+                sharedHref -> return@addInterceptor response.code(200).header("ETag", "\"1\"").body(raw.toResponseBody()).build()
+                else -> error("Unexpected request $url")
+            }
+            response.code(207).body(body.toResponseBody()).build()
+        }.build()
+        val client = CalDavClient(CalDavClient.credentials(endpoint, "user@icloud.com", "test-password"), http)
+        assertEquals(listOf(CalDavCollection(collection, "待办")), client.discover())
+        val resource = client.list(collection, at).tasks.getValue("remote")
+        assertEquals(resourceHref, resource.url)
+        assertEquals(baseline, resource.todo.fields)
+        assertEquals(listOf("REPORT $collection", "GET $resourceHref", "GET $sharedHref"), requests.takeLast(3))
+    }
+
+    @Test fun rejectsICloudRedirectsOutsideTrustedHttpsEndpoints() = runBlocking {
+        val endpoint = "https://caldav.icloud.com/123/principal/"
+        for (redirect in listOf(
+            "https://p49-caldav.icloud.com.example.test/",
+            "https://p49-caldav.icloud.com:8443/",
+            "http://p49-caldav.icloud.com/",
+        )) {
+            val http = OkHttpClient.Builder().followRedirects(false).addInterceptor { chain ->
+                val request = chain.request()
+                assertEquals(endpoint, request.url.toString())
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Moved")
+                    .code(307).header("Location", redirect).body("".toResponseBody()).build()
+            }.build()
+            val client = CalDavClient(CalDavClient.credentials(endpoint, "user@icloud.com", "test-password"), http)
+            assertTrue(runCatching { client.discover() }.exceptionOrNull() is DavFailure)
+        }
+    }
+
+    @Test fun discoversTodosAcrossACustomServersCalendarHomes() = runBlocking {
+        val origin = "https://calendars.example.test"
+        val calendarType = "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype>"
+        val http = OkHttpClient.Builder().followRedirects(false).addInterceptor { chain ->
+            val request = chain.request()
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK")
+            val body = when (request.url.encodedPath) {
+                "/" -> return@addInterceptor response.code(405).body("".toResponseBody()).build()
+                "/.well-known/caldav" -> return@addInterceptor response.code(301).header("Location", "/groupware/dav/entry/").body("".toResponseBody()).build()
+                "/groupware/dav/entry/" -> dav("/groupware/dav/entry/", "<C:calendar-home-set><D:href>/dav/personal/</D:href><D:href>/dav/shared/</D:href></C:calendar-home-set>")
+                "/dav/personal/" -> dav("/dav/personal/events/", "$calendarType<C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set>")
+                "/dav/shared/" -> dav("/dav/shared/tasks/", "$calendarType<C:supported-calendar-component-set><C:comp name=\"VTODO\"/></C:supported-calendar-component-set>")
+                else -> error("Unexpected request ${request.url}")
+            }
+            response.code(207).body(body.toResponseBody()).build()
+        }.build()
+        val client = CalDavClient(CalDavClient.credentials(origin, "user", "test-token"), http)
+        assertEquals(listOf(CalDavCollection("$origin/dav/shared/tasks/", "tasks")), client.discover())
+    }
+
     @Test fun preparesPlainNotesForVikunjaMarkdownRoundTrips() {
         val fields = baseline.copy(note = "第一行\n第二行含有一个反斜线\\", due = null)
         val payload = CalendarTodo.create("test", fields, at, at, vikunja = true)
@@ -229,9 +307,14 @@ class CalDavProtocolTest {
         assertTrue(result.exceptionOrNull() is DavFailure)
     }
 
-    private fun dav(href: String, properties: String) = """
-        <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response>
+    private fun dav(href: String, properties: String) = davReport(davEntry(href, properties))
+
+    private fun davReport(vararg entries: String) =
+        """<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">${entries.joinToString("")}</D:multistatus>"""
+
+    private fun davEntry(href: String, properties: String) = """
+        <D:response>
         <D:href>$href</D:href><D:propstat><D:prop>$properties</D:prop><D:status>HTTP/1.1 200 OK</D:status>
-        </D:propstat></D:response></D:multistatus>
+        </D:propstat></D:response>
     """.trimIndent()
 }

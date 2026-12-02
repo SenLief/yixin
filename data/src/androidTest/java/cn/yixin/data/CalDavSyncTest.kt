@@ -52,7 +52,7 @@ class CalDavSyncTest {
                 repo.open()
                 assertEquals("existing-deck", repo.state.value?.datasetId)
                 assertEquals("已有任务", repo.state.value?.task("existing")?.title)
-                val snapshot = repo.syncSnapshot("scope")
+                val snapshot = repo.syncSnapshot("scope").metadata
                 assertEquals("pending", snapshot.bindings.single().uid)
                 assertNull(snapshot.cursor)
             }
@@ -145,7 +145,7 @@ class CalDavSyncTest {
             RoomDeckRepository(context, name) { "dataset" }.use { repo ->
                 repo.open()
                 server.engine(repo).run()
-                assertNotNull(repo.syncSnapshot("scope").cursor?.token)
+                assertNotNull(repo.syncSnapshot("scope").metadata.cursor?.token)
             }
             val statements = ConcurrentLinkedQueue<String>()
             val database = Room.databaseBuilder(context, YixinDatabase::class.java, name)
@@ -167,10 +167,16 @@ class CalDavSyncTest {
                 assertTrue(statements.none { it.startsWith("BEGIN") })
                 assertEquals(2, repo.state.value?.tasks?.size)
 
+                statements.clear()
+                sync.run()
+                assertTrue(statements.isEmpty())
+
                 server.replace("one", server.fields("one").copy(completed = at + 1_000))
                 server.requests.clear()
+                statements.clear()
                 sync.run()
                 assertEquals(listOf("sync-collection", "GET one.ics"), server.requests)
+                assertTrue(statements.none { "FROM caldav_tasks" in it || "FROM caldav_cursors" in it })
                 val one = checkNotNull(repo.state.value).tasks.first { it.title == "第一项" }
                 assertNotNull(one.completedAt)
 
@@ -182,9 +188,10 @@ class CalDavSyncTest {
                 sync.run()
                 assertEquals(listOf(one.id), repo.state.value?.tasks?.map { it.id })
 
-                repo.addTask("new", Draft("增量检查期间新建"), at, "scope")
+                server.beforeReport = { repo.addTask("new", Draft("增量检查期间新建", dueDate = "2026-12-03"), at, "scope") }
                 sync.run()
                 assertEquals("增量检查期间新建", server.fields("new").title)
+                assertTrue(server.resources.getValue("new.ics").second.contains("DUE;VALUE=DATE:20261203"))
             }
         } finally {
             context.deleteDatabase(name)
@@ -215,7 +222,7 @@ class CalDavSyncTest {
                 server.requests.clear()
                 sync.run()
                 assertEquals(listOf("sync-collection", "calendar-query", "GET two.ics"), server.requests)
-                assertNull(repo.syncSnapshot("scope").cursor?.token)
+                assertNull(repo.syncSnapshot("scope").metadata.cursor?.token)
                 assertEquals(listOf("远端改动"), repo.state.value?.tasks?.map { it.title })
                 server.requests.clear()
                 sync.run()
@@ -234,7 +241,8 @@ class CalDavSyncTest {
     }
 
     private inner class TestDav(private val supportsDelta: Boolean = false) {
-        private val list = CalDavCollection("https://test.example/dav/projects/1/", "测试项目")
+        private val pathPrefix = "/dav/calendars/tasks/"
+        private val list = CalDavCollection("https://test.example$pathPrefix", "测试待办")
         private var version = 1
         private var revision = 1
         private val snapshots = linkedMapOf<String, Map<String, String>>()
@@ -242,6 +250,7 @@ class CalDavSyncTest {
         val requests = mutableListOf<String>()
         var loseNextResponse = false
         var repeatsSnapshots = false
+        var beforeReport: (suspend () -> Unit)? = null
 
         fun expireTokens() = snapshots.clear()
 
@@ -261,6 +270,10 @@ class CalDavSyncTest {
                 var body = ""
                 val code = when (request.method) {
                     "REPORT" -> {
+                        beforeReport?.let { action ->
+                            beforeReport = null
+                            runBlocking { action() }
+                        }
                         val query = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
                         val isDelta = "<D:sync-collection" in query
                         requests.add(if (isDelta) "sync-collection" else "calendar-query")
@@ -316,12 +329,12 @@ class CalDavSyncTest {
             for ((name, value) in resources) {
                 if (previous[name] == value.first) continue
                 val data = if ("<C:calendar-data/>" in query) "<C:calendar-data><![CDATA[${value.second}]]></C:calendar-data>" else ""
-                append("""<D:response><D:href>/dav/projects/1/$name</D:href><D:propstat>
+                append("""<D:response><D:href>$pathPrefix$name</D:href><D:propstat>
                     <D:prop><D:getetag>${value.first}</D:getetag>$data</D:prop>
                     <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""")
             }
             for (name in previous.keys - resources.keys) {
-                append("""<D:response><D:href>/dav/projects/1/$name</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""")
+                append("""<D:response><D:href>$pathPrefix$name</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""")
             }
             if (token != null) append("<D:sync-token>$token</D:sync-token>")
             append("</D:multistatus>")

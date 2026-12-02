@@ -40,16 +40,16 @@ internal class CalDavSync(
 ) {
     suspend fun run(forceFull: Boolean = false): SyncResult {
         val now = clock()
-        val snapshot = repo.syncSnapshot(scope)
-        val cursor = snapshot.cursor
+        val (deck, metadata) = repo.syncSnapshot(scope)
+        val cursor = metadata.cursor
         // Periodically reread contents because some servers use second-resolution ETags.
         val fullCheck = forceFull || cursor == null || now < cursor.checkedAt || now - cursor.checkedAt >= FULL_CHECK_INTERVAL_MS
         val token = cursor?.token.takeUnless { fullCheck }
-        val localTasks = snapshot.deck.tasks.associateBy(Task::id)
+        val localTasks = deck.tasks.associateBy(Task::id)
         val pending = hashSetOf<String>()
         val knownEtags = mutableMapOf<String, String>()
         var hasPendingCreate = false
-        for (row in snapshot.bindings) {
+        for (row in metadata.bindings) {
             val local = localTasks[row.taskId]
             if (row.base == null && !row.deleting && local != null) hasPendingCreate = true
             if (row.sent != null || row.deleting || row.base == null || local == null || !local.syncFields().sameAs(row.base)) {
@@ -75,7 +75,7 @@ internal class CalDavSync(
         val tasks = listing.tasks.toMutableMap()
         val confirmedRemoved = mutableSetOf<String>()
         var skipped = listing.skipped
-        for (binding in snapshot.bindings) {
+        for (binding in metadata.bindings) {
             val href = binding.href ?: continue
             if (binding.uid in tasks || href in listing.unchanged) continue
             if (href in listing.otherComponents) {
@@ -101,10 +101,10 @@ internal class CalDavSync(
                 .takeUnless { it == cursor }
         } else null
         if (tasks.isEmpty() && missing.isEmpty() && nextCursor == null && !hasPendingCreate &&
-            repo.state.value === snapshot.deck
+            repo.state.value === deck
         ) return SyncResult(emptyList(), issue)
 
-        val plan = reconcile(tasks, missing, now, nextCursor)
+        val plan = reconcile(metadata, tasks, missing, now, nextCursor)
         for (item in plan.work) {
             try {
                 upload(item)
@@ -117,14 +117,14 @@ internal class CalDavSync(
     }
 
     private suspend fun reconcile(
+        metadata: CalDavMetadata,
         tasks: Map<String, RemoteTodo>,
         missing: Set<String>,
         now: Long,
         cursor: CalDavCursor?,
     ): SyncPlan =
-        repo.syncChange { deck ->
+        repo.reconcileSync(metadata) { deck, bindings ->
             var next = deck
-            val bindings = bindings(scope)
             val work = mutableListOf<SyncWork>()
             val conflicts = mutableListOf<CalDavConflict>()
             val updates = mutableListOf<CalDavBinding>()

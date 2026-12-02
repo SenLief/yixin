@@ -11,6 +11,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
@@ -42,6 +43,8 @@ internal data class RemoteListing(
 private const val DAV = "DAV:"
 private const val CALDAV = "urn:ietf:params:xml:ns:caldav"
 private const val MAX_BYTES = 16L * 1024 * 1024
+private val iCloudShard = Regex("p[0-9]{1,3}-caldav\\.icloud\\.com")
+private val legacyVikunjaApi = Regex("/api/v[0-9]+(?=/dav(?:/?$|/(?:principals|projects)(?:/|$)))")
 private val xml = "application/xml; charset=utf-8".toMediaType()
 private val ical = "text/calendar; charset=utf-8".toMediaType()
 private val properties = """<D:prop><D:resourcetype/><D:displayname/><D:current-user-principal/><C:calendar-home-set/><C:supported-calendar-component-set/></D:prop>"""
@@ -76,12 +79,16 @@ internal class CalDavClient(
         if (found.isNotEmpty()) return@withContext found
         // Vikunja now exposes /dav without the API version segment that older clients stored.
         val legacyPath = endpoint.encodedPath
-        val currentPath = legacyPath.replace(Regex("/api/v[0-9]+(?=/dav(?:/|$))"), "")
+        val currentPath = legacyPath.replace(legacyVikunjaApi, "")
         if (error is DavFailure && error.status == 404 && currentPath != legacyPath) {
             return@withContext findCollections(endpoint.newBuilder().encodedPath(currentPath).build(), visited, 0)
         }
         if (endpoint.encodedPath == "/") {
-            return@withContext findCollections(endpoint.resolve("/.well-known/caldav")!!, visited, 0)
+            try {
+                return@withContext findCollections(endpoint.resolve("/.well-known/caldav")!!, visited, 0)
+            } catch (error: DavFailure) {
+                if (start.isFailure || error.status !in listOf(404, 405)) throw error
+            }
         }
         start.getOrThrow()
     }
@@ -92,7 +99,7 @@ internal class CalDavClient(
         first.entries.filter { it.supportsTodos() }.map { it.collection(first.url) }.let {
             if (it.isNotEmpty()) return it.distinctBy(CalDavCollection::url)
         }
-        val homes = first.entries.mapNotNull { it.link(CALDAV, "calendar-home-set") }
+        val homes = first.entries.flatMap { it.links(CALDAV, "calendar-home-set") }.distinct()
         if (homes.isNotEmpty()) return homes.flatMap { home ->
             val lists = propfind(resolve(first.url, home), "1")
             lists.entries.filter { it.supportsTodos() }.map { it.collection(lists.url) }
@@ -109,7 +116,7 @@ internal class CalDavClient(
     suspend fun list(collection: String, now: Long, knownEtags: Map<String, String>? = null): RemoteListing = withContext(Dispatchers.IO) {
         val url = resolve(endpoint, collection)
         val response = call("REPORT", url, calendarQuery(knownEtags == null), xml, "Depth" to "1")
-        val entries = multistatus(response).entries.map { resolve(response.url, it.href) to it }
+        val entries = multistatus(response).entries.map { url.normalizeResourceHost(resolve(response.url, it.href)) to it }
         readListing(url, entries, knownEtags.orEmpty(), null, now)
     }
 
@@ -135,7 +142,7 @@ internal class CalDavClient(
             val following = report.token ?: return@withContext null
             var partial = false
             for (entry in report.entries) {
-                val href = resolve(response.url, entry.href)
+                val href = url.normalizeResourceHost(resolve(response.url, entry.href))
                 if (entry.status == 507 && href.isSameCollection(url)) partial = true
                 else entries[href] = entry
             }
@@ -211,8 +218,9 @@ internal class CalDavClient(
         val response = call("GET", href)
         if (response.status == 404 || response.status == 410) return null
         requireStatus(response, 200)
-        checkChild(collection, response.url)
-        return response
+        val resource = collection.normalizeResourceHost(response.url)
+        checkChild(collection, resource)
+        return response.copy(url = resource)
     }
 
     suspend fun put(collection: String, href: String, etag: String?, content: String): Int =
@@ -260,10 +268,11 @@ internal class CalDavClient(
 
     private fun resolve(base: HttpUrl, href: String): HttpUrl {
         // Older Vikunja versions return DAV-relative paths without their API mount prefix.
-        val mount = base.encodedPath.substringBefore("/dav/", "")
-        val path = if (mount.isNotEmpty() && href.startsWith("/dav/")) mount + href else href
+        val mount = legacyVikunjaApi.find(base.encodedPath)?.let { base.encodedPath.take(it.range.last + 1) }
+        val path = if (mount != null && href.startsWith("/dav/")) mount + href else href
         val target = base.resolve(path) ?: throw DavFailure(0, "服务端返回了无效的 CalDAV 地址。")
-        if (!sameOrigin(endpoint, target) || target.username.isNotEmpty() || target.password.isNotEmpty()) {
+        val trustedOrigin = sameOrigin(endpoint, target) || (endpoint.isICloudCalDav() && target.isICloudCalDav())
+        if (!trustedOrigin || target.username.isNotEmpty() || target.password.isNotEmpty()) {
             throw DavFailure(0, "服务端返回了其他站点的 CalDAV 地址。")
         }
         return target.newBuilder().fragment(null).build()
@@ -273,22 +282,30 @@ internal class CalDavClient(
         method: String, url: HttpUrl, body: String? = null, type: okhttp3.MediaType? = null,
         vararg headers: Pair<String, String>,
     ): DavResponse {
+        val readOnly = method in listOf("GET", "PROPFIND", "REPORT")
         var target = url
         repeat(5) {
             val request = Request.Builder().url(target).header("Authorization", auth).header("Cache-Control", "no-cache")
                 .method(method, body?.toRequestBody(type))
             headers.forEach { (name, value) -> request.header(name, value) }
-            val redirect = http.newCall(request.build()).execute().use { response ->
-                if (response.code in listOf(301, 302, 307, 308) && method in listOf("GET", "PROPFIND", "REPORT")) {
-                    response.header("Location") ?: throw DavFailure(0, "CalDAV 重定向缺少连接地址。")
-                } else {
-                    val source = response.body?.source()
-                    val needsBody = method in listOf("GET", "PROPFIND", "REPORT") && response.isSuccessful
-                    val text = if (needsBody && source != null) {
-                        if (source.request(MAX_BYTES + 1)) throw DavFailure(0, "CalDAV 响应太大，请选择较小的待办列表。")
-                        source.readUtf8()
-                    } else ""
-                    return DavResponse(target, response.code, response.header("ETag"), text)
+            val response = http.newCall(request.build()).execute()
+            val redirect = try {
+                response.use {
+                    if (readOnly && response.code in listOf(301, 302, 307, 308)) {
+                        response.header("Location") ?: throw DavFailure(0, "CalDAV 重定向缺少连接地址。")
+                    } else {
+                        val source = response.body?.source()
+                        val text = if (readOnly && response.isSuccessful && source != null) {
+                            if (source.request(MAX_BYTES + 1)) throw DavFailure(0, "CalDAV 响应太大，请选择较小的待办列表。")
+                            source.readUtf8()
+                        } else ""
+                        return DavResponse(target, response.code, response.header("ETag"), text)
+                    }
+                }
+            } finally {
+                // HTTP/1.0 closes by default, even without a Connection header.
+                if (response.protocol == Protocol.HTTP_1_0 && !response.header("Connection").equals("keep-alive", true)) {
+                    http.connectionPool.evictAll()
                 }
             }
             target = resolve(target, redirect)
@@ -327,6 +344,11 @@ internal class CalDavClient(
 internal fun strongEtag(value: String?) = value?.trim()?.takeIf { it.length > 2 && it.startsWith('"') && it.endsWith('"') }
 
 private fun sameOrigin(a: HttpUrl, b: HttpUrl) = a.scheme == b.scheme && a.host == b.host && a.port == b.port
+private fun HttpUrl.isICloudCalDav() = isHttps && port == 443 && (host == "caldav.icloud.com" || iCloudShard.matches(host))
+// iCloud may use its shared host and the account shard interchangeably in resource hrefs.
+private fun HttpUrl.normalizeResourceHost(resource: HttpUrl) =
+    if (host != resource.host && isICloudCalDav() && resource.isICloudCalDav()) resource.newBuilder().host(host).build()
+    else resource
 private fun HttpUrl.isSameCollection(other: HttpUrl) = encodedPath.trimEnd('/') == other.encodedPath.trimEnd('/')
 private data class DavResponse(val url: HttpUrl, val status: Int, val etag: String?, val body: String)
 private data class DavProperties(val url: HttpUrl, val entries: List<DavEntry>)
@@ -345,7 +367,11 @@ private fun requireStatus(response: DavResponse, vararg expected: Int) {
 
 internal data class DavEntry(val href: String, val status: Int?, private val properties: List<Element>) {
     fun property(ns: String, tag: String) = properties.firstOrNull { it.namespaceURI == ns && it.localName == tag }
-    fun link(ns: String, tag: String) = property(ns, tag)?.child(DAV, "href")?.textContent?.trim()
+    fun links(ns: String, tag: String) = property(ns, tag)?.children().orEmpty()
+        .filter { it.namespaceURI == DAV && it.localName == "href" }
+        .map { it.textContent.trim() }
+        .filter(String::isNotEmpty)
+    fun link(ns: String, tag: String) = links(ns, tag).firstOrNull()
     fun isCollection() = property(DAV, "resourcetype")?.child(DAV, "collection") != null
     fun supportsTodos(): Boolean {
         if (property(DAV, "resourcetype")?.child(CALDAV, "calendar") == null) return false
