@@ -34,6 +34,12 @@ printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$work_dir/release.ke
 "$build_tools/apksigner" sign --ks "$work_dir/release.keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
     --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
     --out "$work_dir/signed.apk" "$work_dir/aligned.apk"
-"$build_tools/apksigner" verify --verbose "$work_dir/signed.apk"
+verification=$("$build_tools/apksigner" verify --verbose --print-certs "$work_dir/signed.apk")
+fingerprint=$(sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' <<< "$verification")
+if [[ "$fingerprint" != "$(< scripts/release-certificate.sha256)" ]]; then
+    echo 'APK signing certificate does not match the pinned release certificate.' >&2
+    exit 1
+fi
+printf '%s\n' "$verification"
 
 mv -- "$work_dir/signed.apk" "$output_dir/yixin-android-$version.apk"

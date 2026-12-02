@@ -40,16 +40,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          if [[ -z "$ANDROID_KEYSTORE_BASE64" && -z "$ANDROID_KEYSTORE_PASSWORD" && -z "$ANDROID_KEY_ALIAS" && -z "$ANDROID_KEY_PASSWORD" ]]; then
-            ./gradlew --no-daemon "-PreleaseTag=$GITHUB_REF_NAME" :app:assembleDebug
-            apk=app/build/outputs/apk/debug/app-debug.apk
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
-            mkdir -p app/build/release-artifacts
-            cp -- "$apk" "app/build/release-artifacts/yixin-android-${GITHUB_REF_NAME#v}-debug.apk"
-          else
-            bash scripts/sign-apk.sh "$GITHUB_REF_NAME"
-          fi
+        run: bash scripts/sign-apk.sh "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
