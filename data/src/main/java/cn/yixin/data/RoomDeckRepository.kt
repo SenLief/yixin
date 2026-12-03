@@ -71,12 +71,19 @@ class RoomDeckRepository internal constructor(
         }
     }
 
-    suspend fun deleteTask(id: String): Unit = syncChange { deck ->
-        binding(id)?.let { row ->
-            if (row.base == null && row.sent == null) removeBindings(listOf(id))
-            else putBinding(row.copy(deleting = true))
+    suspend fun deleteTask(id: String): Unit = locked { previous ->
+        val row = dao.binding(id)
+        val next = previous.withoutTask(id)
+        val discardBinding = row != null && row.base == null && row.sent == null
+        if (row != null && (discardBinding || !row.deleting)) {
+            commitSync(previous) {
+                if (discardBinding) removeBindings(listOf(id)) else markBindingDeleting(id)
+                next to Unit
+            }
+        } else if (next !== previous) {
+            commit(previous) { next to Unit }
         }
-        deck.withoutTask(id) to Unit
+        Unit
     }
 
     internal suspend fun syncSnapshot(scope: String) = locked { deck ->

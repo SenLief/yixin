@@ -198,6 +198,29 @@ class CalDavSyncTest {
                 statements.clear()
                 assertTrue(repo.syncSnapshot("scope").metadata === metadata)
                 assertTrue(statements.isEmpty())
+
+                repo.deleteTask("offline")
+                assertNull(repo.state.value?.task("offline"))
+                statements.clear()
+                repo.deleteTask("offline")
+                assertTrue(repo.syncSnapshot("scope").metadata === metadata)
+                assertTrue(statements.single().contains("FROM caldav_tasks"))
+
+                statements.clear()
+                repo.deleteTask("new")
+                val bindingUpdates = statements.filter { it.startsWith("UPDATE") && "caldav_tasks" in it }
+                assertEquals(1, bindingUpdates.size)
+                assertTrue(statements.none { it.startsWith("INSERT") && "caldav_tasks" in it })
+                val deleting = repo.syncSnapshot("scope").metadata
+                assertTrue(deleting.bindings.single { it.taskId == "new" }.deleting)
+
+                statements.clear()
+                repo.deleteTask("new")
+                assertTrue(repo.syncSnapshot("scope").metadata === deleting)
+                assertTrue(statements.single().contains("FROM caldav_tasks"))
+                sync.run()
+                assertTrue("new.ics" !in server.resources)
+                assertTrue(repo.syncSnapshot("scope").metadata.bindings.none { it.taskId == "new" })
             }
         } finally {
             context.deleteDatabase(name)

@@ -69,6 +69,29 @@ private class CardHitAreas {
     }
 }
 
+private class CardSwitch(val direction: Int, val targetId: String) {
+    var animation: Job? = null
+    var submitted = false
+}
+
+private data class CardDrag(val axis: CardAxis, val distance: Float, val viewport: IntSize)
+
+private class CardTouch(val taskId: String, val targetId: String? = null) {
+    var drag: CardDrag? = null
+    var released = false
+}
+
+private class CardInput {
+    var touch: CardTouch? = null
+    var callbacks: CardGestureCallbacks? = null
+}
+
+private class CardGestureCallbacks(
+    val begin: (Offset) -> Boolean,
+    val move: (CardAxis, Float, IntSize) -> Unit,
+    val end: (CardAxis?, Float, Boolean) -> Unit,
+)
+
 @Composable
 internal fun CardDeck(
     task: Task,
@@ -79,49 +102,35 @@ internal fun CardDeck(
     short: Boolean,
     modifier: Modifier,
 ) {
-    // The promoted card has already reached its resting pose when the committed ID changes.
-    key(task.id) {
-        CardDeckStage(task, tasks, deck, model, height, short, modifier)
-    }
-}
-
-@Composable
-private fun CardDeckStage(
-    task: Task,
-    tasks: List<Task>,
-    deck: DeckState,
-    model: YixinViewModel,
-    height: Dp,
-    short: Boolean,
-    modifier: Modifier,
-) {
     val c = LocalYixinColors.current
     val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
+    val scope = key(task.id) { rememberCoroutineScope() }
     val hitAreas = remember { CardHitAreas() }
+    val input = remember { CardInput() }
     val canNavigate = deck.pinnedId == null && tasks.size > 1
     val pinned = deck.pinnedId == task.id
     val reduceMotion = deck.preferences.reduceMotion
     val position = remember(tasks, task.id) { tasks.indexOfFirst { it.id == task.id } }
     val cardHeight = height + ((density.fontScale - 1f).coerceAtLeast(0f) * 88f).dp
 
-    var axis by remember { mutableStateOf<CardAxis?>(null) }
-    var distance by remember { mutableFloatStateOf(0f) }
-    var threshold by remember { mutableFloatStateOf(1f) }
-    var exitProgress by remember { mutableFloatStateOf(0f) }
-    var settling by remember { mutableStateOf(false) }
-    var returnAnimation by remember { mutableStateOf<Job?>(null) }
-    val previewIndex by remember(position, tasks.size, reduceMotion, canNavigate) {
+    var axis by remember(task.id) { mutableStateOf<CardAxis?>(null) }
+    var distance by remember(task.id) { mutableFloatStateOf(0f) }
+    var threshold by remember(task.id) { mutableFloatStateOf(1f) }
+    var exitProgress by remember(task.id) { mutableFloatStateOf(0f) }
+    var settling by remember(task.id) { mutableStateOf(false) }
+    var returnAnimation by remember(task.id) { mutableStateOf<Job?>(null) }
+    var pendingSwitch by remember(task.id) { mutableStateOf<CardSwitch?>(null) }
+    val previewIndex by remember(task.id, position, tasks.size, reduceMotion, canNavigate) {
         derivedStateOf(structuralEqualityPolicy()) {
             if (!reduceMotion && canNavigate && axis == CardAxis.Horizontal && distance != 0f) {
                 (position + if (distance < 0f) 1 else tasks.lastIndex) % tasks.size
             } else null
         }
     }
-    val verticalReady by remember(reduceMotion) {
+    val verticalReady by remember(task.id, reduceMotion) {
         derivedStateOf(structuralEqualityPolicy()) { !reduceMotion && axis == CardAxis.Vertical && abs(distance) >= threshold }
     }
-    val gestureHint by remember(pinned, canNavigate) {
+    val gestureHint by remember(task.id, pinned, canNavigate) {
         derivedStateOf(structuralEqualityPolicy()) {
             val hint = when (axis) {
                 CardAxis.Horizontal -> when {
@@ -172,13 +181,18 @@ private fun CardDeckStage(
         animation.start()
     }
 
-    fun beginGesture(at: Offset): Boolean {
-        if (!hitAreas.canDrag(at)) return false
-        if (!settling) return true
-        val animation = returnAnimation ?: return false
-        animation.cancel()
-        resetDrag()
-        return true
+    fun finishSwitch(switch: CardSwitch) {
+        if (switch.submitted) return
+        switch.submitted = true
+        switch.animation?.cancel()
+        exitProgress = 1f
+        model.navigateFrom(task.id, switch.direction) { switched ->
+            if (!switched) {
+                pendingSwitch = null
+                if (input.touch?.taskId == task.id) input.touch = null
+                returnToCenter()
+            }
+        }
     }
 
     fun release(gestureAxis: CardAxis, displacement: Float, cancelled: Boolean) {
@@ -186,19 +200,24 @@ private fun CardDeckStage(
         val passed = !cancelled && abs(displacement) >= threshold
         if (gestureAxis == CardAxis.Horizontal && canNavigate && passed) {
             val direction = if (displacement < 0f) 1 else -1
-            scope.launch {
-                if (!reduceMotion) {
-                    val releaseDistance = distance
-                    val travel = with(density) { 100.dp.toPx() } * sign(displacement)
-                    animate(0f, 1f, animationSpec = tween(360, easing = switchEasing)) { fraction, _ ->
-                        exitProgress = fraction
-                        distance = releaseDistance + fraction * travel
-                    }
-                }
-                model.navigateFrom(task.id, direction) { switched ->
-                    if (!switched) returnToCenter()
-                }
+            val next = tasks[(position + direction + tasks.size) % tasks.size]
+            val switch = CardSwitch(direction, next.id)
+            pendingSwitch = switch
+            if (reduceMotion) {
+                finishSwitch(switch)
+                return
             }
+            switch.animation = scope.launch(start = CoroutineStart.LAZY) {
+                val releaseDistance = distance
+                val travel = with(density) { 100.dp.toPx() } * sign(displacement)
+                animate(0f, 1f, animationSpec = tween(360, easing = switchEasing)) { fraction, _ ->
+                    exitProgress = fraction
+                    distance = releaseDistance + fraction * travel
+                }
+                switch.animation = null
+                finishSwitch(switch)
+            }
+            switch.animation?.start()
         } else {
             val performAction = gestureAxis == CardAxis.Vertical && passed
             if (performAction) {
@@ -214,23 +233,79 @@ private fun CardDeckStage(
     val openDetails = { model.showCurrent() }
     val edit = { model.open(Screen.Editor(task.id)) }
 
+    fun showDrag(locked: CardAxis, displacement: Float, viewport: IntSize) {
+        axis = locked
+        distance = displacement
+        threshold = if (locked == CardAxis.Horizontal) maxOf(minHorizontal, viewport.width * 0.19f)
+        else maxOf(minVertical, viewport.height * 0.26f)
+    }
+
+    fun syncTouchToCard() {
+        val touch = input.touch?.takeIf { it.taskId != task.id } ?: return
+        input.touch = null
+        if (touch.targetId != task.id) return
+        if (!touch.released) input.touch = CardTouch(task.id)
+        touch.drag?.let { drag ->
+            showDrag(drag.axis, drag.distance, drag.viewport)
+            if (touch.released) release(drag.axis, drag.distance, cancelled = false)
+        }
+    }
+
+    fun beginGesture(at: Offset): Boolean {
+        syncTouchToCard()
+        if (!hitAreas.canDrag(at) || input.touch?.released == true) return false
+        val switch = pendingSwitch
+        if (switch == null && settling) {
+            val animation = returnAnimation ?: return false
+            animation.cancel()
+            resetDrag()
+        }
+        input.touch = CardTouch(task.id, switch?.targetId)
+        return true
+    }
+
+    fun moveGesture(locked: CardAxis, displacement: Float, viewport: IntSize) {
+        syncTouchToCard()
+        val touch = input.touch ?: return
+        if (touch.targetId == null) showDrag(locked, displacement, viewport)
+        else {
+            touch.drag = CardDrag(locked, displacement, viewport)
+            pendingSwitch?.let(::finishSwitch)
+        }
+    }
+
+    fun endGesture(locked: CardAxis?, displacement: Float, cancelled: Boolean) {
+        syncTouchToCard()
+        val touch = input.touch ?: return
+        if (touch.targetId != null && locked != null && !cancelled) {
+            touch.released = true
+            return
+        }
+        input.touch = null
+        if (touch.targetId == null && locked != null) {
+            release(locked, displacement, cancelled)
+        }
+    }
+
+    // Keep the pointer on the stage. A drag begun during a switch belongs to the arriving card.
+    SideEffect {
+        input.callbacks = CardGestureCallbacks(::beginGesture, ::moveGesture, ::endGesture)
+        syncTouchToCard()
+    }
+
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier.fillMaxWidth().testTag("deck-gesture-area")
                 .onGloballyPositioned { hitAreas.origin = it.positionInRoot() }
-                .pointerInput(canNavigate, reduceMotion, minHorizontal, minVertical, downLimit) {
+                .pointerInput(Unit) {
                     detectCardDrag(
-                        canStart = ::beginGesture,
+                        canStart = { input.callbacks?.begin?.invoke(it) == true },
                         onDrag = { locked, displacement, viewport ->
-                            axis = locked
-                            distance = displacement
-                            threshold = if (locked == CardAxis.Horizontal) {
-                                maxOf(minHorizontal, viewport.width * 0.19f)
-                            } else {
-                                maxOf(minVertical, viewport.height * 0.26f)
-                            }
+                            input.callbacks?.move?.invoke(locked, displacement, viewport)
                         },
-                        onEnd = ::release,
+                        onEnd = { locked, displacement, cancelled ->
+                            input.callbacks?.end?.invoke(locked, displacement, cancelled)
+                        },
                     )
                 },
         ) {
@@ -262,7 +337,7 @@ private fun CardDeckStage(
                         transformOrigin = TransformOrigin(0.5f, 0.65f)
                         val width = size.width.coerceAtLeast(1f)
                         val horizontal = axis == CardAxis.Horizontal && canNavigate
-                        val x = if (horizontal) distance * 0.80f else 0f
+                        val x = if (horizontal) distance else 0f
                         translationX = x
                         rotationZ = (x / width * 22f).coerceIn(-8f, 8f)
                         translationY = when {
@@ -272,8 +347,7 @@ private fun CardDeckStage(
                                 val lift = sin(PI * fraction).toFloat()
                                 -minOf(width * 0.087f, 32.dp.toPx()) * lift * lift
                             }
-                            axis == CardAxis.Vertical && distance < 0f -> distance * 0.80f
-                            axis == CardAxis.Vertical -> (distance * 0.65f).coerceAtMost(downLimit)
+                            axis == CardAxis.Vertical -> distance.coerceAtMost(downLimit)
                             else -> 0f
                         }
                         scaleX = 1f - exitProgress * 0.03f
@@ -318,7 +392,7 @@ private fun CardDeckStage(
 private suspend fun PointerInputScope.detectCardDrag(
     canStart: (Offset) -> Boolean,
     onDrag: (CardAxis, Float, IntSize) -> Unit,
-    onEnd: (CardAxis, Float, Boolean) -> Unit,
+    onEnd: (CardAxis?, Float, Boolean) -> Unit,
 ) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
@@ -341,15 +415,14 @@ private suspend fun PointerInputScope.detectCardDrag(
                     distance = if (locked == CardAxis.Horizontal) delta.x else delta.y
                     change.consume()
                     onDrag(locked, distance, size)
-                    if (!change.pressed) {
-                        released = true
-                        onEnd(locked, distance, false)
-                        break
-                    }
-                } else if (!change.pressed) break
+                }
+                if (!change.pressed) {
+                    released = true
+                    break
+                }
             }
         } finally {
-            if (!released) axis?.let { onEnd(it, distance, true) }
+            onEnd(axis, distance, !released)
         }
     }
 }

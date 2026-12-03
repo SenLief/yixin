@@ -223,7 +223,7 @@ internal class CalDavSync(
             val status = client.delete(collection.url, href, checkNotNull(etag))
             if (status in listOf(409, 412)) throw changedOnServer()
             repo.syncChange { deck ->
-                if (binding(row.taskId)?.deleting == true) removeBindings(listOf(row.taskId))
+                removeDeletingBinding(row.taskId)
                 deck to Unit
             }
             return

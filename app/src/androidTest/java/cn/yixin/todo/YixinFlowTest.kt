@@ -406,29 +406,10 @@ class YixinFlowTest {
         assertEquals(secondId, model.state.value?.currentId)
     }
 
-    @Test fun holdingTheCardDuringItsReturnStillAllowsTheNextSwipe() {
-        await("卡片叠")
-        val model = model()
-        val repo = (ui.activity.application as YixinApplication).repository
-        val previous = checkNotNull(model.state.value)
-        val firstId = UUID.randomUUID().toString()
-        val secondId = UUID.randomUUID().toString()
-        val first = "回弹手势第一张"
-        val second = "回弹手势第二张"
-        runBlocking {
-            repo.change {
-                val deck = it.add(firstId, Draft(first), 1).add(secondId, Draft(second), 2)
-                deck.copy(
-                    currentId = firstId, pinnedId = null,
-                    manualOrder = listOf(firstId, secondId) + it.manualOrder,
-                    preferences = deck.preferences.copy(sortMode = Sort.manual, homeView = HomeView.cards, reduceMotion = false),
-                )
-            }
-        }
-        try {
-            await(first)
+    @Test fun holdingTheCardDuringItsReturnStillAllowsTheNextSwipe() =
+        withGestureDeck(listOf("回弹手势第一张", "回弹手势第二张")) { model, ids ->
             val card = ui.onNodeWithTag("deck-gesture-area").performScrollTo()
-            val title = ui.onNodeWithText(first, useUnmergedTree = true)
+            val title = ui.onNodeWithText("回弹手势第一张", useUnmergedTree = true)
             val restingLeft = title.fetchSemanticsNode().boundsInRoot.left
             ui.mainClock.autoAdvance = false
             try {
@@ -448,12 +429,56 @@ class YixinFlowTest {
             } finally {
                 ui.mainClock.autoAdvance = true
             }
-            ui.waitUntil(8_000) { model.state.value?.currentId == secondId }
-            await(second)
+            ui.waitUntil(8_000) { model.state.value?.currentId == ids[1] }
+            await("回弹手势第二张")
+        }
+
+    @Test fun aSecondSwipeDuringCardPromotionReachesTheThirdCard() =
+        withGestureDeck(listOf("连续手势第一张", "连续手势第二张", "连续手势第三张")) { model, ids ->
+            val card = ui.onNodeWithTag("deck-gesture-area").performScrollTo()
+            ui.mainClock.autoAdvance = false
+            try {
+                card.performTouchInput {
+                    down(center)
+                    moveTo(center - Offset(width * 0.30f, 0f), delayMillis = 64)
+                    up()
+                }
+                ui.mainClock.advanceTimeBy(48)
+                assertEquals(ids[0], model.state.value?.currentId)
+                card.performTouchInput {
+                    down(center)
+                    moveTo(center - Offset(width * 0.30f, 0f), delayMillis = 64)
+                    up()
+                }
+            } finally {
+                ui.mainClock.autoAdvance = true
+            }
+            ui.waitUntil(8_000) { model.state.value?.currentId == ids[2] }
+            await("连续手势第三张")
+        }
+
+    private fun withGestureDeck(titles: List<String>, exercise: (YixinViewModel, List<String>) -> Unit) {
+        await("卡片叠")
+        val model = model()
+        val repo = (ui.activity.application as YixinApplication).repository
+        val previous = checkNotNull(model.state.value)
+        val ids = titles.map { UUID.randomUUID().toString() }
+        runBlocking {
+            repo.change {
+                val deck = ids.zip(titles).fold(it) { current, (id, title) -> current.add(id, Draft(title), 1) }
+                deck.copy(
+                    currentId = ids.first(), pinnedId = null,
+                    manualOrder = ids + it.manualOrder,
+                    preferences = deck.preferences.copy(sortMode = Sort.manual, homeView = HomeView.cards, reduceMotion = false),
+                )
+            }
+        }
+        try {
+            await(titles.first())
+            exercise(model, ids)
         } finally {
             runBlocking {
-                repo.deleteTask(firstId)
-                repo.deleteTask(secondId)
+                ids.forEach { repo.deleteTask(it) }
                 repo.change {
                     it.copy(currentId = previous.currentId, pinnedId = previous.pinnedId, preferences = previous.preferences)
                 }
