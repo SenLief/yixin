@@ -13,7 +13,7 @@ import cn.yixin.core.togglePin
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.Executor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -149,11 +149,11 @@ class CalDavSyncTest {
             }
             val statements = ConcurrentLinkedQueue<String>()
             val database = Room.databaseBuilder(context, YixinDatabase::class.java, name)
-                .setQueryCallback(object : RoomDatabase.QueryCallback {
+                .setQueryCallback(Dispatchers.Unconfined, object : RoomDatabase.QueryCallback {
                     override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
                         statements.add(sqlQuery)
                     }
-                }, Executor { it.run() })
+                })
                 .build()
             RoomDeckRepository(database) { "unused" }.use { repo ->
                 repo.open()
@@ -170,6 +170,14 @@ class CalDavSyncTest {
                 statements.clear()
                 sync.run()
                 assertTrue(statements.isEmpty())
+
+                // Reconcile an empty report after the local deck changes in flight.
+                server.beforeReport = {
+                    repo.change { it.copy(shuffleSeed = it.shuffleSeed + 1) }
+                    statements.clear()
+                }
+                sync.run()
+                assertTrue("No-op reconciliation ran SQL: $statements", statements.isEmpty())
 
                 server.replace("one", server.fields("one").copy(completed = at + 1_000))
                 server.requests.clear()
@@ -220,7 +228,18 @@ class CalDavSyncTest {
                 assertTrue(statements.single().contains("FROM caldav_tasks"))
                 sync.run()
                 assertTrue("new.ics" !in server.resources)
-                assertTrue(repo.syncSnapshot("scope").metadata.bindings.none { it.taskId == "new" })
+                val beforeFullCheck = repo.syncSnapshot("scope").metadata
+                assertTrue(beforeFullCheck.bindings.none { it.taskId == "new" })
+
+                statements.clear()
+                val checkedAt = at + 60_000
+                server.engine(repo, checkedAt).run(forceFull = true)
+                val afterFullCheck = repo.syncSnapshot("scope").metadata
+                assertEquals(checkedAt, afterFullCheck.cursor?.checkedAt)
+                assertTrue(beforeFullCheck.bindings === afterFullCheck.bindings)
+                assertTrue("Expected a cursor write: $statements", statements.any { "caldav_cursors" in it })
+                assertTrue("Unexpected metadata reads: $statements",
+                    statements.none { "FROM caldav_tasks" in it || "FROM caldav_cursors" in it })
             }
         } finally {
             context.deleteDatabase(name)
@@ -289,7 +308,7 @@ class CalDavSyncTest {
             resources["$uid.ics"] = etag() to CalendarTodo.create(uid, fields, at, at)
         }
 
-        fun engine(repo: RoomDeckRepository): CalDavSync {
+        fun engine(repo: RoomDeckRepository, now: Long = at): CalDavSync {
             val http = OkHttpClient.Builder().addInterceptor { chain ->
                 val request = chain.request()
                 val path = request.url.pathSegments.last()
@@ -350,7 +369,7 @@ class CalDavSyncTest {
                 response.code(code).body(body.toResponseBody()).build()
             }.build()
             val client = CalDavClient(CalDavClient.credentials(list.url, "tester", "secret"), http)
-            return CalDavSync(repo, client, list, "scope") { at }
+            return CalDavSync(repo, client, list, "scope") { now }
         }
 
         private fun report(query: String, previous: Map<String, String>, token: String?) = buildString {

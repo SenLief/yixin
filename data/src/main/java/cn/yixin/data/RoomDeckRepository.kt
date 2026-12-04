@@ -96,12 +96,25 @@ class RoomDeckRepository internal constructor(
         locked { previous -> commitSync(previous) { transform(previous) } }
 
     internal suspend fun <T> reconcileSync(
-        metadata: CalDavMetadata,
-        transform: suspend DeckDao.(DeckState, List<CalDavBinding>) -> Pair<DeckState, T>,
+        scope: String,
+        reconcile: (DeckState, List<CalDavBinding>) -> CalDavReconciliation<T>,
     ): T = locked { previous ->
         // A local write may have changed the bindings while the network request was in flight.
-        val bindings = if (calDavMetadata === metadata) metadata.bindings else dao.bindings(metadata.scope)
-        commitSync(previous) { transform(previous, bindings) }
+        val cached = calDavMetadata?.takeIf { it.scope == scope }
+        val changes = reconcile(previous, cached?.bindings ?: dao.bindings(scope))
+        val bindingsChanged = changes.updates.isNotEmpty() || changes.removals.isNotEmpty()
+        val cursor = changes.cursor
+        if (!bindingsChanged && cursor == null && previous == changes.deck) return@locked changes.result
+
+        if (bindingsChanged || cursor != null) calDavMetadata = null
+        val result = commit(previous) {
+            if (changes.updates.isNotEmpty()) putBindings(changes.updates)
+            for (ids in changes.removals.chunked(SQLITE_BATCH_SIZE)) removeBindings(ids)
+            if (cursor != null) putCursor(cursor)
+            changes.deck to changes.result
+        }
+        if (!bindingsChanged && cursor != null && cached != null) calDavMetadata = cached.copy(cursor = cursor)
+        result
     }
 
     private suspend fun <T> commitSync(previous: DeckState, transform: suspend DeckDao.() -> Pair<DeckState, T>): T {
@@ -129,6 +142,13 @@ class RoomDeckRepository internal constructor(
 
 internal data class CalDavMetadata(val scope: String, val bindings: List<CalDavBinding>, val cursor: CalDavCursor?)
 internal data class CalDavSnapshot(val deck: DeckState, val metadata: CalDavMetadata)
+internal data class CalDavReconciliation<T>(
+    val deck: DeckState,
+    val updates: List<CalDavBinding>,
+    val removals: List<String>,
+    val cursor: CalDavCursor?,
+    val result: T,
+)
 
 private suspend fun DeckDao.read(device: DeviceRow) = DeckState(
     datasetId = device.datasetId,

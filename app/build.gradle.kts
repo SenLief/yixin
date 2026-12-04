@@ -4,7 +4,7 @@ plugins {
     kotlin("plugin.compose")
 }
 
-val appVersion = "0.0.8"
+val appVersion = "0.0.9"
 providers.gradleProperty("releaseTag").orNull?.let { tag ->
     require(tag == "v$appVersion") { "Release tag must be v$appVersion, got $tag." }
 }
@@ -16,7 +16,7 @@ android {
         applicationId = "cn.yixin.todo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1012
+        versionCode = 1013
         versionName = appVersion
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

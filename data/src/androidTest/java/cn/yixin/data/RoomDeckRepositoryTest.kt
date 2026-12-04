@@ -21,7 +21,7 @@ import cn.yixin.core.select
 import cn.yixin.core.togglePin
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.Executor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -80,7 +80,7 @@ class RoomDeckRepositoryTest {
             }
         }
         val database = Room.databaseBuilder(context, YixinDatabase::class.java, name)
-            .setQueryCallback(callback, Executor { it.run() })
+            .setQueryCallback(Dispatchers.Unconfined, callback)
             .build()
         try {
             RoomDeckRepository(database) { "dataset" }.use { repository ->

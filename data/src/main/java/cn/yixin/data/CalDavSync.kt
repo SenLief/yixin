@@ -104,7 +104,7 @@ internal class CalDavSync(
             repo.state.value === deck
         ) return SyncResult(emptyList(), issue)
 
-        val plan = reconcile(metadata, tasks, missing, now, nextCursor)
+        val plan = reconcile(tasks, missing, now, nextCursor)
         for (item in plan.work) {
             try {
                 upload(item)
@@ -117,13 +117,12 @@ internal class CalDavSync(
     }
 
     private suspend fun reconcile(
-        metadata: CalDavMetadata,
         tasks: Map<String, RemoteTodo>,
         missing: Set<String>,
         now: Long,
         cursor: CalDavCursor?,
     ): SyncPlan =
-        repo.reconcileSync(metadata) { deck, bindings ->
+        repo.reconcileSync(scope) { deck, bindings ->
             var next = deck
             val work = mutableListOf<SyncWork>()
             val conflicts = mutableListOf<CalDavConflict>()
@@ -195,10 +194,7 @@ internal class CalDavSync(
                 remote.toTask(id, now)
             }
             next = next.withImportedTasks(imports)
-            if (updates.isNotEmpty()) putBindings(updates)
-            removals.chunked(SQLITE_BATCH_SIZE).forEach { removeBindings(it) }
-            if (cursor != null && conflicts.isEmpty()) putCursor(cursor)
-            next to SyncPlan(work, conflicts)
+            CalDavReconciliation(next, updates, removals, cursor.takeIf { conflicts.isEmpty() }, SyncPlan(work, conflicts))
         }
 
     private suspend fun upload(item: SyncWork) {
