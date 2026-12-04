@@ -17,7 +17,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 
-internal enum class Glyph { Brand, Stack, Draw, Palette, Sliders, Edit, Trash, Expand, Clock, Play, Archive, Calendar, Pin, PinOff, Close, Up, Sun, SunFilled }
+internal enum class Glyph { Brand, Stack, Draw, Palette, Sliders, Edit, Trash, Flag, Expand, Clock, Play, Archive, Calendar, Pin, PinOff, Close, Up, Sun, SunFilled }
 
 @Composable
 internal fun HomeGlyph(glyph: Glyph, color: Color, modifier: Modifier, description: String? = null) {
@@ -120,6 +120,17 @@ internal fun HomeGlyph(glyph: Glyph, color: Color, modifier: Modifier, descripti
                     }
                     line(10f, 10f, 10f, 17f)
                     line(14f, 10f, 14f, 17f)
+                }
+                Glyph.Flag -> {
+                    drawPath(Path().apply {
+                        moveTo(3.5f, 3.5f)
+                        lineTo(20.5f, 3.5f)
+                        lineTo(17f, 8.75f)
+                        lineTo(20.5f, 14f)
+                        lineTo(3.5f, 14f)
+                        close()
+                    }, color)
+                    line(3.5f, 4f, 3.5f, 21f)
                 }
                 Glyph.Expand -> {
                     line(6.5f, 17.5f, 17.5f, 6.5f)

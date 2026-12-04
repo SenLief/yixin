@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.view.KeyEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -15,6 +16,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isPopup
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -643,6 +645,62 @@ class YixinFlowTest {
             ui.waitUntil(8_000) { model.running.value?.base?.taskId == chosenId }
         } finally {
             ui.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test fun homeShowsOnlyFlagsForAllFourEnergyLevels() {
+        await("卡片叠")
+        val model = model()
+        val repo = (ui.activity.application as YixinApplication).repository
+        val previous = checkNotNull(model.state.value)
+        val ids = Energy.entries.associateWith { UUID.randomUUID().toString() }
+        runBlocking {
+            repo.change { state ->
+                ids.entries.fold(state) { deck, (energy, id) ->
+                    val initial = if (energy == Energy.urgent) Energy.medium else energy
+                    deck.add(id, Draft("旗标测试 ${id.take(8)}", energy = initial), 1)
+                }.copy(pinnedId = null, preferences = state.preferences.copy(homeView = HomeView.cards, sortMode = Sort.manual))
+            }
+        }
+
+        try {
+            for ((energy, id) in ids) {
+                ui.runOnIdle { model.select(id) }
+                await("旗标测试 ${id.take(8)}")
+                if (energy == Energy.urgent) {
+                    ui.onNodeWithContentDescription("编辑任务").performClick()
+                    await("编辑这一件")
+                    ui.onNodeWithText("安排一下").performScrollTo().performClick()
+                    ui.onNodeWithContentDescription("需要多少精力").performScrollTo().performClick()
+                    ui.onNode(hasText("十万火急") and hasAnyAncestor(isPopup())).performClick()
+                    ui.onNodeWithText("保存这张卡片").performScrollTo().performClick()
+                    awaitHome()
+                    assertEquals(Energy.urgent, model.state.value?.task(id)?.energy)
+                }
+                ui.onNodeWithText(energy.label).assertDoesNotExist()
+                ui.onNodeWithContentDescription("精力：${energy.label}").assertIsDisplayed()
+                val flags = ui.onAllNodesWithTag("card-energy-flag", useUnmergedTree = true)
+                val expectedCount = if (energy == Energy.urgent) 3 else 1
+                flags.assertCountEquals(expectedCount)
+                val categoryStart = ui.onNodeWithText("未分类", useUnmergedTree = true)
+                    .assertIsDisplayed().fetchSemanticsNode().boundsInRoot.left
+                repeat(expectedCount) { index ->
+                    val right = flags[index].assertIsDisplayed().fetchSemanticsNode().boundsInRoot.right
+                    assertTrue(right < categoryStart)
+                }
+            }
+
+            ui.onNodeWithText("展开").performScrollTo().performClick()
+            await("眼前这一件")
+            val detail = hasAnyAncestor(isDialog())
+            ui.onNode(hasText("十万火急") and detail).assertIsDisplayed()
+            ui.onNode(hasContentDescription("精力：十万火急") and detail).assertDoesNotExist()
+        } finally {
+            runBlocking {
+                ids.values.forEach { repo.deleteTask(it) }
+                repo.change { it.copy(currentId = previous.currentId, pinnedId = previous.pinnedId,
+                    preferences = previous.preferences) }
+            }
         }
     }
 

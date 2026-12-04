@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 class BackupTest {
     @Test fun roundTripPreservesIdsArchiveOrderPreferencesAndPausedFocus() {
         val state = triple().addCategory(Category("category-draw", "色卡", TagColor.rose))
-            .edit("c", Draft("画山", category = "category-draw"), 10)
+            .edit("c", Draft("画山", energy = Energy.urgent, category = "category-draw"), 10)
             .complete("b", 13)
             .select("c").togglePin("c")
             .saveProgress(FocusProgress("c", FocusMode.countdown, 60_000, 9_424))

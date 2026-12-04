@@ -23,7 +23,7 @@ enum class Ritual(val label: String) {
 
 @Serializable
 enum class Energy(val label: String) {
-    low("轻松做"), medium("投入一点"), high("需要专注")
+    low("轻松做"), medium("投入一点"), high("需要专注"), urgent("十万火急")
 }
 
 @Serializable

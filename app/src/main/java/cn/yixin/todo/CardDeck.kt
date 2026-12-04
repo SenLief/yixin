@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntSize
 import cn.yixin.core.Category
 import cn.yixin.core.DeckState
+import cn.yixin.core.Energy
 import cn.yixin.core.Task
 import java.time.LocalDate
 import kotlin.math.PI
@@ -471,6 +473,7 @@ private fun CardFace(
                     Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    CardEnergyFlags(task.energy)
                     Row(Modifier.weight(1f, fill = false), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         val dot = category?.let { rgb(it.color.rgb.toLong()) } ?: c.muted
@@ -519,6 +522,23 @@ private fun CardFace(
             Box(Modifier.align(Alignment.CenterHorizontally).size(gripWidth, 3.dp)
                 .background(if (ready) c.accent else c.line, CircleShape))
         }
+    }
+}
+
+@Composable
+private fun CardEnergyFlags(energy: Energy) {
+    val c = LocalYixinColors.current
+    val tint = when (energy) {
+        Energy.low -> c.muted
+        Energy.medium -> if (c.dark) rgb(0xF4C95B) else rgb(0x9B6800)
+        Energy.high, Energy.urgent -> MaterialTheme.colorScheme.error
+    }
+    val count = if (energy == Energy.urgent) 3 else 1
+    Row(
+        Modifier.semantics { contentDescription = "精力：${energy.label}" },
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        repeat(count) { HomeGlyph(Glyph.Flag, tint, Modifier.size(16.dp).testTag("card-energy-flag")) }
     }
 }
 
