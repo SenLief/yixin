@@ -51,10 +51,9 @@ private val dateLabel = DateTimeFormatter.ofPattern("M月d日EEEE", Locale.SIMPL
 
 @Composable
 internal fun CalendarView(
-    tasks: List<Task>, deck: DeckState, selectedDate: String?, selectDate: (String?) -> Unit,
-    openEditor: () -> Unit, openTask: (Task) -> Unit,
+    tasks: List<Task>, deck: DeckState, today: LocalDate, selectedDate: String?, selectDate: (String?) -> Unit,
+    openEditor: () -> Unit, openTask: (Task) -> Unit, addToToday: (String) -> Unit,
 ) {
-    val today = LocalDate.now()
     val selected = selectedDate?.let(LocalDate::parse)
     var monthText by rememberSaveable { mutableStateOf(YearMonth.from(selected ?: today).toString()) }
     var showAgenda by rememberSaveable { mutableStateOf(false) }
@@ -90,8 +89,9 @@ internal fun CalendarView(
         ) {
             if (agenda) {
                 CalendarAgenda(
-                    selected, tasksByDate[selectedDate].orEmpty(), deck, interactive,
+                    selected, tasksByDate[selectedDate].orEmpty(), deck, interactive, isToday = selected == today,
                     onReturn = { showAgenda = false }, openEditor = openEditor, openTask = openTask,
+                    addToToday = addToToday,
                 )
             } else {
                 CalendarPicker(
@@ -190,8 +190,8 @@ private fun CalendarDay(
 
 @Composable
 private fun CalendarAgenda(
-    date: LocalDate?, tasks: List<Task>, deck: DeckState, interactive: Boolean,
-    onReturn: () -> Unit, openEditor: () -> Unit, openTask: (Task) -> Unit,
+    date: LocalDate?, tasks: List<Task>, deck: DeckState, interactive: Boolean, isToday: Boolean,
+    onReturn: () -> Unit, openEditor: () -> Unit, openTask: (Task) -> Unit, addToToday: (String) -> Unit,
 ) {
     val c = LocalYixinColors.current
     val buttonShape = RoundedCornerShape(10.dp)
@@ -225,7 +225,9 @@ private fun CalendarAgenda(
         if (tasks.isEmpty()) CalendarEmpty(date, interactive, openEditor)
         tasks.forEach { task ->
             key(task.id) {
-                TaskRow(task, deck, enabled = interactive && deck.canSelect(task), onClick = { openTask(task) })
+                TaskRow(task, deck, enabled = interactive && deck.canSelect(task), onClick = { openTask(task) }) {
+                    AddToTodayButton(task, isToday = isToday, enabled = interactive) { addToToday(task.id) }
+                }
             }
         }
     }

@@ -118,6 +118,60 @@ class YixinFlowTest {
         }
     }
 
+    @Test fun addsAnUnscheduledCalendarTaskToTodayWithoutOpeningDetails() {
+        await("卡片叠")
+        val model = model()
+        val repo = (ui.activity.application as YixinApplication).repository
+        val previous = checkNotNull(model.state.value)
+        val today = LocalDate.parse(model.today.value)
+        val current = UUID.randomUUID().toString()
+        val target = UUID.randomUUID().toString()
+        val title = "日历安排 " + target.take(8)
+        val before = runBlocking {
+            repo.change {
+                val deck = it.add(current, Draft("眼前任务", dueDate = today.toString()), 1)
+                    .add(target, Draft(title), 2)
+                deck.copy(currentId = current, pinnedId = null,
+                    preferences = deck.preferences.copy(homeView = HomeView.calendar))
+            }
+        }
+
+        try {
+            await("回到今天")
+            ui.onNodeWithText("未安排", substring = true).performScrollTo().performClick()
+            await("返回日历")
+            ui.onNodeWithContentDescription("将「$title」添加到今天")
+                .performScrollTo().assertIsEnabled().performTouchInput {
+                    down(center)
+                    up()
+                }
+            ui.waitUntil(8_000) { model.state.value?.task(target)?.dueDate == today.toString() }
+
+            ui.onNodeWithText("返回日历").assertIsDisplayed()
+            ui.onNodeWithText(title).assertDoesNotExist()
+            assertEquals(listOf(Screen.Home), model.screens.value)
+            assertEquals(current, model.state.value?.currentId)
+            assertEquals(before.manualOrder, model.state.value?.manualOrder)
+
+            ui.onNodeWithText("返回日历").performClick()
+            await("回到今天")
+            ui.onNodeWithContentDescription("${today.monthValue}月${today.dayOfMonth}日", substring = true)
+                .performScrollTo().performClick()
+            await(title)
+            ui.onNodeWithContentDescription("「$title」已在今天").assertIsNotEnabled()
+            ui.onNodeWithText(title).performScrollTo().performClick()
+            await("眼前这一件")
+            assertEquals(Screen.Detail(target), model.screens.value.last())
+        } finally {
+            runBlocking {
+                repo.deleteTask(target)
+                repo.deleteTask(current)
+                repo.change { it.copy(currentId = previous.currentId, pinnedId = previous.pinnedId,
+                    preferences = previous.preferences) }
+            }
+        }
+    }
+
     @Test fun showsTheHomeTaglineAndSortsTheStackIndependentlyOfTheHome() {
         await("ONE THING, WHOLE HEART.")
         val model = model()
@@ -622,6 +676,18 @@ class YixinFlowTest {
         ui.onNodeWithText("投入一点").assertIsDisplayed()
         ui.onNode(hasText("25 分钟") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         val detail = hasAnyAncestor(isDialog())
+        val edit = ui.onNode(hasContentDescription("编辑任务") and detail)
+        val delete = ui.onNode(hasContentDescription("删除任务") and detail)
+        val editBounds = edit.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val deleteBounds = delete.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(editBounds.right <= deleteBounds.left)
+        assertEquals(editBounds.center.y, deleteBounds.center.y, 1f)
+        ui.onNode(hasText("删除任务") and detail).assertDoesNotExist()
+        delete.performClick()
+        await("删除「$title」？")
+        ui.onNode(hasText("取消") and detail).performClick()
+        await("眼前这一件")
+        assertEquals(title, model.state.value?.task(id)?.title)
         val focusBounds = ui.onNode(hasText("开始") and detail).performScrollTo().assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot
         val completeBounds = ui.onNode(hasText("做好了") and detail).assertIsDisplayed()
@@ -632,7 +698,7 @@ class YixinFlowTest {
         assertEquals(focusBounds.height, completeBounds.height, 1f)
         assertTrue(focusBounds.height >= 53 * ui.activity.resources.displayMetrics.density)
         ui.onNodeWithContentDescription("关闭").assertDoesNotExist()
-        ui.onNode(hasContentDescription("编辑任务") and hasAnyAncestor(isDialog())).performClick()
+        edit.performClick()
         await("编辑这一件")
         assertEquals(listOf(Screen.Home, Screen.Editor(id)), model.screens.value)
         ui.onNodeWithContentDescription("这一件，想做什么？").performTextReplacement(updated)

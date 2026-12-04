@@ -38,6 +38,7 @@ import cn.yixin.core.Task
 import cn.yixin.core.cardsFor
 import cn.yixin.core.currentCard
 import cn.yixin.core.ordered
+import java.time.LocalDate
 
 @Composable
 internal fun rememberOrderedTasks(deck: DeckState): List<Task> =
@@ -102,10 +103,13 @@ internal fun Home(deck: DeckState, model: YixinViewModel) {
                 HomeHeading(calendar)
                 Spacer(Modifier.height(if (short) 16.dp else 21.dp))
                 if (calendar) {
-                    val addForSelectedDate = { model.open(Screen.Editor(null, defaultDueDate = calendarDate)) }
-                    CalendarView(tasks, deck, calendarDate, { calendarDate = it }, addForSelectedDate) { task ->
-                        model.select(task.id, details = true)
-                    }
+                    CalendarView(
+                        tasks, deck, today = LocalDate.parse(today), selectedDate = calendarDate,
+                        selectDate = { calendarDate = it },
+                        openEditor = { model.open(Screen.Editor(null, defaultDueDate = calendarDate)) },
+                        openTask = { model.select(it.id, details = true) },
+                        addToToday = model::addToToday,
+                    )
                 } else if (selected == null) {
                     val unpin = deck.pinnedId?.takeIf { todayOnly }?.let { id -> { model.pin(id) } }
                     EmptyDeck(cardHeight, archived > 0, todayOnly, openEditor, unpin)

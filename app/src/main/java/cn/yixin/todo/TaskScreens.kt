@@ -172,15 +172,7 @@ internal fun TaskList(deck: DeckState, model: YixinViewModel, archive: Boolean) 
                         if (selectable && currentId == task.id) {
                             PinButton(deck.pinnedId == task.id, onClick = { model.pin(task.id) })
                         }
-                        val isToday = task.dueDate == today
-                        IconButton(onClick = { model.addToToday(task.id) }, enabled = !isToday) {
-                            HomeGlyph(
-                                if (isToday) Glyph.SunFilled else Glyph.Sun,
-                                if (isToday) c.accent else c.muted,
-                                Modifier.size(20.dp),
-                                if (isToday) "「${task.title}」已在今天" else "将「${task.title}」添加到今天",
-                            )
-                        }
+                        AddToTodayButton(task, isToday = task.dueDate == today) { model.addToToday(task.id) }
                     }
                 }
             }
@@ -191,6 +183,19 @@ internal fun TaskList(deck: DeckState, model: YixinViewModel, archive: Boolean) 
             pendingDelete = null
             model.deleteTask(task.id)
         }
+    }
+}
+
+@Composable
+internal fun AddToTodayButton(task: Task, isToday: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val c = LocalYixinColors.current
+    IconButton(onClick = onClick, enabled = enabled && !isToday) {
+        HomeGlyph(
+            if (isToday) Glyph.SunFilled else Glyph.Sun,
+            if (isToday) c.accent else c.muted,
+            Modifier.size(20.dp),
+            if (isToday) "「${task.title}」已在今天" else "将「${task.title}」添加到今天",
+        )
     }
 }
 

@@ -162,8 +162,9 @@ internal fun TaskDetails(task: Task, deck: DeckState, model: YixinViewModel) {
     val selectable = deck.canSelect(task)
     val category = deck.activeCategory(task.category)
     TaskPanel("眼前这一件", model::back, tools = {
-        PanelIcon(Glyph.Edit, "编辑任务") { model.open(Screen.Editor(task.id)) }
         if (selectable) PinButton(pinned) { model.pin(task.id) }
+        PanelIcon(Glyph.Edit, "编辑任务") { model.open(Screen.Editor(task.id)) }
+        PanelIcon(Glyph.Trash, "删除任务", tint = MaterialTheme.colorScheme.error) { delete = true }
     }) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -210,9 +211,6 @@ internal fun TaskDetails(task: Task, deck: DeckState, model: YixinViewModel) {
                 Spacer(Modifier.width(8.dp))
                 Text("做好了", textAlign = TextAlign.Center)
             }
-        }
-        TextButton(onClick = { delete = true }, modifier = Modifier.align(Alignment.End)) {
-            Text("删除任务", color = MaterialTheme.colorScheme.error)
         }
     }
     if (delete) DeleteTaskDialog(task, dismiss = { delete = false }) {
