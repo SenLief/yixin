@@ -6,9 +6,14 @@ import cn.yixin.core.Task
 import cn.yixin.core.complete
 import cn.yixin.core.restore
 import java.util.UUID
-import kotlinx.coroutines.CancellationException
 
 enum class ConflictKind { fields, removedRemotely, removedLocally, uncertainCompletion }
+
+enum class CalDavConflictPolicy(val label: String) {
+    manual("手动处理"),
+    local("以本机为最新"),
+    server("以服务端为最新"),
+}
 
 class CalDavConflict internal constructor(
     val taskId: String,
@@ -36,6 +41,7 @@ internal class CalDavSync(
     private val client: CalDavClient,
     private val collection: CalDavCollection,
     private val scope: String,
+    private val policy: CalDavConflictPolicy = CalDavConflictPolicy.manual,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     suspend fun run(forceFull: Boolean = false): SyncResult {
@@ -130,6 +136,11 @@ internal class CalDavSync(
             val removals = mutableListOf<String>()
             val boundUids = bindings.mapTo(hashSetOf()) { it.uid }
             val localTasks = deck.tasks.associateBy(Task::id)
+            val preferLocal = when (policy) {
+                CalDavConflictPolicy.manual -> null
+                CalDavConflictPolicy.local -> true
+                CalDavConflictPolicy.server -> false
+            }
             for (initial in bindings) {
                 val remote = tasks[initial.uid]
                 var local = localTasks[initial.taskId]
@@ -140,7 +151,14 @@ internal class CalDavSync(
                         if (initial.deleting || local == null || local.syncFields().sameAs(checkNotNull(initial.base))) {
                             next = next.withoutTask(initial.taskId)
                             removals.add(initial.taskId)
-                        } else conflicts.add(conflict(initial, local, null, ConflictKind.removedRemotely))
+                        } else if (preferLocal == null) {
+                            conflicts.add(conflict(initial, local, null, ConflictKind.removedRemotely))
+                        } else {
+                            next = resolveConflict(
+                                next, initial, initial, local, null, ConflictKind.removedRemotely,
+                                preferLocal, now, updates, removals, work,
+                            )
+                        }
                     }
                     continue
                 }
@@ -158,10 +176,16 @@ internal class CalDavSync(
                 if (row.deleting) {
                     val remoteChanged = base == null || !base.sameAs(remote.todo.fields) ||
                         (row.etag != null && remote.etag != null && row.etag != remote.etag)
-                    if (remoteChanged) conflicts.add(conflict(initial, null, remote, ConflictKind.removedLocally))
-                    else {
-                        row.committed(remote).takeUnless { it == initial }?.let(updates::add)
-                        work.add(SyncWork(row, null, remote))
+                    if (remoteChanged) {
+                        if (preferLocal == null) conflicts.add(conflict(initial, null, remote, ConflictKind.removedLocally))
+                        else next = resolveConflict(
+                            next, initial, row, null, remote, ConflictKind.removedLocally,
+                            preferLocal, now, updates, removals, work,
+                        )
+                    } else {
+                        val committed = row.committed(remote)
+                        committed.takeUnless { it == initial }?.let(updates::add)
+                        work.add(SyncWork(committed, null, remote))
                     }
                     continue
                 }
@@ -175,7 +199,18 @@ internal class CalDavSync(
                 if (remote.todo.vikunja && remote.todo.recurring && base != null && base.completed == null &&
                     row.sent?.completed != null && remote.todo.fields.completed == null && localFields.completed != null
                 ) {
-                    conflicts.add(conflict(initial, local, remote, ConflictKind.uncertainCompletion))
+                    if (preferLocal == null) conflicts.add(conflict(initial, local, remote, ConflictKind.uncertainCompletion))
+                    else next = resolveConflict(
+                        next, initial, row, local, remote, ConflictKind.uncertainCompletion,
+                        preferLocal, now, updates, removals, work,
+                    )
+                    continue
+                }
+                if (preferLocal != null) {
+                    next = resolveConflict(
+                        next, initial, row, local, remote, ConflictKind.fields,
+                        preferLocal, now, updates, removals, work,
+                    )
                     continue
                 }
                 val merged = if (base != null) mergeFields(base, localFields, remote.todo.fields)
@@ -185,8 +220,9 @@ internal class CalDavSync(
                     continue
                 }
                 next = next.applyFields(local, merged.fields, now)
-                row.committed(remote).takeUnless { it == initial }?.let(updates::add)
-                if (!merged.fields.sameAs(remote.todo.fields)) work.add(SyncWork(row, next.task(local.id), remote))
+                val committed = row.committed(remote)
+                committed.takeUnless { it == initial }?.let(updates::add)
+                if (!merged.fields.sameAs(remote.todo.fields)) work.add(SyncWork(committed, next.task(local.id), remote))
             }
             val imports = tasks.filterKeys { it !in boundUids }.map { (uid, remote) ->
                 val id = UUID.randomUUID().toString()
@@ -218,9 +254,9 @@ internal class CalDavSync(
         if (desired == null) {
             val status = client.delete(collection.url, href, checkNotNull(etag))
             if (status in listOf(409, 412)) throw changedOnServer()
-            repo.syncChange { deck ->
-                removeDeletingBinding(row.taskId)
-                deck to Unit
+            repo.reconcileSync(scope) { deck, bindings ->
+                val removals = if (bindings.any { it.taskId == row.taskId && it.deleting }) listOf(row.taskId) else emptyList()
+                CalDavReconciliation(deck, emptyList(), removals, null, Unit)
             }
             return
         }
@@ -229,9 +265,12 @@ internal class CalDavSync(
         val content = remote?.todo?.update(desired, now) ?: CalendarTodo.create(row.uid, desired, checkNotNull(local).createdAt, now, vikunja)
         val status = client.put(collection.url, href, etag, content)
         if (status in listOf(404, 409, 412)) {
-            repo.syncChange { deck ->
-                binding(row.taskId)?.takeUnless { it.deleting }?.let { putBinding(it.copy(sent = null)) }
-                deck to Unit
+            repo.reconcileSync(scope) { deck, bindings ->
+                val cleared = bindings.find { it.taskId == row.taskId }
+                    ?.takeUnless { it.deleting || it.sent == null }
+                    ?.let { listOf(it.copy(sent = null)) }
+                    .orEmpty()
+                CalDavReconciliation(deck, cleared, emptyList(), null, Unit)
             }
             throw changedOnServer()
         }
@@ -244,63 +283,101 @@ internal class CalDavSync(
         if (!advancedRecurrence && !actual.matchesSent(desired, saved.todo.vikunja)) {
             throw DavFailure(0, "服务端返回的任务与提交内容不一致，已保留本机修改。")
         }
-        repo.syncChange { deck ->
-            val binding = binding(row.taskId) ?: return@syncChange (deck to Unit)
+        repo.reconcileSync(scope) { deck, bindings ->
+            val binding = bindings.find { it.taskId == row.taskId }
+                ?: return@reconcileSync CalDavReconciliation(deck, emptyList(), emptyList(), null, Unit)
             val latest = deck.task(row.taskId)
             val updated = if (latest == null) deck else {
                 val rebased = mergeFields(desired, latest.syncFields(), actual, preferLocal = true).fields
                 deck.applyFields(latest, rebased, clock())
             }
-            putBinding(binding.committed(saved))
-            updated to Unit
+            val committed = binding.committed(saved).takeUnless { it == binding }
+            CalDavReconciliation(updated, listOfNotNull(committed), emptyList(), null, Unit)
         }
     }
 
     private suspend fun stage(id: String, href: String, desired: SyncFields?): Boolean =
-        repo.syncChange { deck ->
-            val row = binding(id) ?: return@syncChange (deck to false)
+        repo.reconcileSync(scope) { deck, bindings ->
+            val row = bindings.find { it.taskId == id }
+                ?: return@reconcileSync CalDavReconciliation(deck, emptyList(), emptyList(), null, false)
             val latest = deck.task(id)
             val current = if (desired == null) row.deleting else !row.deleting && latest?.syncFields()?.sameAs(desired) == true
-            if (current) putBinding(row.copy(href = href, sent = desired))
-            deck to current
+            val staged = if (current) row.copy(href = href, sent = desired).takeUnless { it == row } else null
+            CalDavReconciliation(deck, listOfNotNull(staged), emptyList(), null, current)
         }
 
-    suspend fun resolve(conflict: CalDavConflict, useLocal: Boolean) {
-        repo.syncChange { deck ->
-            val id = conflict.taskId
-            val row = binding(id) ?: return@syncChange (deck to Unit)
-            if (row != conflict.expected || row.scope != scope) return@syncChange (deck to Unit)
-            val remote = conflict.remote
-            val local = deck.task(id)
+    suspend fun resolve(conflict: CalDavConflict, useLocal: Boolean) = resolveAll(listOf(conflict), useLocal)
+
+    suspend fun resolveAll(conflicts: List<CalDavConflict>, useLocal: Boolean) {
+        if (conflicts.isEmpty()) return
+        repo.reconcileSync(scope) { deck, bindings ->
+            var next = deck
             val now = clock()
-            val next = when (conflict.kind) {
-                ConflictKind.removedRemotely -> {
-                    if (!useLocal) {
-                        removeBindings(listOf(id))
-                        deck.withoutTask(id)
-                    } else {
-                        putBinding(CalDavBinding(id, scope, UUID.randomUUID().toString()))
-                        deck
-                    }
-                }
-                ConflictKind.removedLocally -> {
-                    val saved = checkNotNull(remote)
-                    putBinding(row.committed(saved).copy(deleting = useLocal))
-                    if (useLocal) deck else deck.importRemote(id, saved, now)
-                }
-                ConflictKind.fields, ConflictKind.uncertainCompletion -> {
-                    val saved = checkNotNull(remote)
-                    val here = checkNotNull(local).syncFields()
-                    val fields = row.base?.let { mergeFields(it, here, saved.todo.fields, useLocal).fields }
-                        ?: if (useLocal) here else saved.todo.fields
-                    val resolved = if (conflict.kind == ConflictKind.uncertainCompletion && !useLocal) {
-                        fields.copy(completed = saved.todo.fields.completed)
-                    } else fields
-                    putBinding(row.committed(saved))
-                    deck.applyFields(local, resolved, now)
-                }
+            val byId = bindings.associateBy(CalDavBinding::taskId)
+            val updates = mutableListOf<CalDavBinding>()
+            val removals = mutableListOf<String>()
+            for (conflict in conflicts) {
+                val row = byId[conflict.taskId] ?: continue
+                if (row != conflict.expected || row.scope != scope) continue
+                next = resolveConflict(
+                    next, row, row, next.task(conflict.taskId), conflict.remote, conflict.kind,
+                    useLocal, now, updates, removals,
+                )
             }
-            next to Unit
+            CalDavReconciliation(next, updates, removals, null, Unit)
+        }
+    }
+
+    private fun resolveConflict(
+        deck: DeckState,
+        initial: CalDavBinding,
+        row: CalDavBinding,
+        local: Task?,
+        remote: RemoteTodo?,
+        kind: ConflictKind,
+        useLocal: Boolean,
+        now: Long,
+        updates: MutableList<CalDavBinding>,
+        removals: MutableList<String>,
+        work: MutableList<SyncWork>? = null,
+    ): DeckState = when (kind) {
+        ConflictKind.removedRemotely -> {
+            if (!useLocal) {
+                removals.add(row.taskId)
+                deck.withoutTask(row.taskId)
+            } else {
+                val replacement = CalDavBinding(row.taskId, scope, UUID.randomUUID().toString())
+                updates.add(replacement)
+                if (local != null) work?.add(SyncWork(replacement, local, null))
+                deck
+            }
+        }
+        ConflictKind.removedLocally -> {
+            val saved = checkNotNull(remote)
+            val updated = row.committed(saved).copy(deleting = useLocal)
+            updated.takeUnless { it == initial }?.let(updates::add)
+            if (useLocal) {
+                work?.add(SyncWork(updated, null, saved))
+                deck
+            } else {
+                deck.importRemote(row.taskId, saved, now)
+            }
+        }
+        ConflictKind.fields, ConflictKind.uncertainCompletion -> {
+            val saved = checkNotNull(remote)
+            if (local == null) deck else {
+                val here = local.syncFields()
+                val fields = row.base?.let { mergeFields(it, here, saved.todo.fields, useLocal).fields }
+                    ?: if (useLocal) here else saved.todo.fields
+                val resolved = if (kind == ConflictKind.uncertainCompletion && !useLocal) {
+                    fields.copy(completed = saved.todo.fields.completed)
+                } else fields
+                val next = deck.applyFields(local, resolved, now)
+                val committed = row.committed(saved)
+                committed.takeUnless { it == initial }?.let(updates::add)
+                if (!resolved.sameAs(saved.todo.fields)) work?.add(SyncWork(committed, next.task(local.id), saved))
+                next
+            }
         }
     }
 }

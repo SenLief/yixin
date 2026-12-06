@@ -72,6 +72,7 @@ internal fun <T> ChoiceField(
     choices: List<T>,
     label: (T) -> String,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onSelect: (T) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -79,13 +80,13 @@ internal fun <T> ChoiceField(
         if (title.isNotEmpty()) Text(title, color = LocalYixinColors.current.muted, style = MaterialTheme.typography.labelLarge)
         Box {
             OutlinedButton(
-                onClick = { expanded = true }, modifier = Modifier.fillMaxWidth(),
+                onClick = { expanded = true }, enabled = enabled, modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Text(label(selected), modifier = Modifier.weight(1f))
                 Icon(Icons.Filled.KeyboardArrowDown, null)
             }
-            DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenu(expanded && enabled, onDismissRequest = { expanded = false }) {
                 choices.forEach { choice ->
                     DropdownMenuItem(text = { Text(label(choice)) }, onClick = {
                         expanded = false

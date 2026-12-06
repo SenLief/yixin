@@ -92,6 +92,9 @@ class CalDavProtocolTest {
         val conflicted = remote.copy(title = "远端")
         assertEquals(listOf(CalDavField.title), mergeFields(baseline, local, conflicted).conflicts)
         assertEquals(conflicted.copy(completed = at), mergeFields(baseline, local, conflicted, false).fields)
+        assertEquals(local.copy(note = remote.note), mergeFields(baseline, local, conflicted, true).fields)
+        assertTrue(mergeFields(baseline, local, conflicted, true).conflicts.isEmpty())
+        assertTrue(mergeFields(baseline, local, conflicted, false).conflicts.isEmpty())
     }
 
     @Test fun discoversVikunjaProjectAndUsesConditionalDavWrites() = runBlocking {

@@ -41,7 +41,9 @@ class RoomDeckRepository internal constructor(
         if (committed.value != null) return
         mutex.withLock {
             if (committed.value != null) return
-            committed.value = database.withTransaction {
+            val existing = dao.device()
+            committed.value = if (existing != null) dao.read(existing)
+            else database.withTransaction {
                 val device = dao.device()
                 if (device != null) dao.read(device)
                 else {
@@ -64,22 +66,33 @@ class RoomDeckRepository internal constructor(
             change { it.add(id, draft, at) }
             return
         }
-        syncChange { deck ->
-            val next = deck.add(id, draft, at)
-            putBinding(CalDavBinding(id, scope, id))
-            next to Unit
+        val binding = CalDavBinding(id, scope, id)
+        locked { previous ->
+            val cached = calDavMetadata
+            val nextCache = applyBindingDelta(cached, scope, updates = listOf(binding))
+            calDavMetadata = null
+            commit(previous) {
+                putBinding(binding)
+                previous.add(id, draft, at) to Unit
+            }
+            calDavMetadata = nextCache
         }
     }
 
     suspend fun deleteTask(id: String): Unit = locked { previous ->
+        val cached = calDavMetadata
         val row = dao.binding(id)
         val next = previous.withoutTask(id)
         val discardBinding = row != null && row.base == null && row.sent == null
         if (row != null && (discardBinding || !row.deleting)) {
-            commitSync(previous) {
+            val nextCache = if (discardBinding) applyBindingDelta(cached, row.scope, removals = listOf(id))
+            else applyBindingDelta(cached, row.scope, updates = listOf(row.copy(deleting = true)))
+            calDavMetadata = null
+            commit(previous) {
                 if (discardBinding) removeBindings(listOf(id)) else markBindingDeleting(id)
                 next to Unit
             }
+            calDavMetadata = nextCache
         } else if (next !== previous) {
             commit(previous) { next to Unit }
         }
@@ -92,9 +105,6 @@ class RoomDeckRepository internal constructor(
         CalDavSnapshot(deck, metadata)
     }
 
-    internal suspend fun <T> syncChange(transform: suspend DeckDao.(DeckState) -> Pair<DeckState, T>): T =
-        locked { previous -> commitSync(previous) { transform(previous) } }
-
     internal suspend fun <T> reconcileSync(
         scope: String,
         reconcile: (DeckState, List<CalDavBinding>) -> CalDavReconciliation<T>,
@@ -106,6 +116,7 @@ class RoomDeckRepository internal constructor(
         val cursor = changes.cursor
         if (!bindingsChanged && cursor == null && previous == changes.deck) return@locked changes.result
 
+        val nextCache = applyBindingDelta(cached, scope, changes.updates, changes.removals, cursor)
         if (bindingsChanged || cursor != null) calDavMetadata = null
         val result = commit(previous) {
             if (changes.updates.isNotEmpty()) putBindings(changes.updates)
@@ -113,13 +124,29 @@ class RoomDeckRepository internal constructor(
             if (cursor != null) putCursor(cursor)
             changes.deck to changes.result
         }
-        if (!bindingsChanged && cursor != null && cached != null) calDavMetadata = cached.copy(cursor = cursor)
+        if (nextCache != null) calDavMetadata = nextCache
         result
     }
 
-    private suspend fun <T> commitSync(previous: DeckState, transform: suspend DeckDao.() -> Pair<DeckState, T>): T {
-        calDavMetadata = null
-        return commit(previous, transform)
+    private fun applyBindingDelta(
+        cached: CalDavMetadata?,
+        scope: String,
+        updates: List<CalDavBinding> = emptyList(),
+        removals: Collection<String> = emptyList(),
+        cursor: CalDavCursor? = null,
+    ): CalDavMetadata? {
+        if (cached == null) return null
+        if (cached.scope != scope) return cached
+        val bindings = if (updates.isEmpty() && removals.isEmpty()) cached.bindings else {
+            val byId = cached.bindings.associateByTo(linkedMapOf(), CalDavBinding::taskId)
+            removals.forEach(byId::remove)
+            for (binding in updates) {
+                if (binding.scope == scope) byId[binding.taskId] = binding
+                else byId.remove(binding.taskId)
+            }
+            byId.values.toList()
+        }
+        return CalDavMetadata(scope, bindings, cursor ?: cached.cursor)
     }
 
     private suspend fun <T> locked(action: suspend (DeckState) -> T): T = withContext(Dispatchers.Default) {

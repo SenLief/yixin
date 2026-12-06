@@ -41,6 +41,7 @@ import cn.yixin.core.select
 import cn.yixin.core.togglePin
 import cn.yixin.data.CalDavCollection
 import cn.yixin.data.CalDavConflict
+import cn.yixin.data.CalDavConflictPolicy
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalDate
@@ -212,6 +213,14 @@ class YixinViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resolveCalDav(conflict: CalDavConflict, useLocal: Boolean) {
         viewModelScope.launch { calDav.resolve(conflict, useLocal) }
+    }
+
+    fun resolveAllCalDav(useLocal: Boolean) {
+        viewModelScope.launch { calDav.resolveAll(useLocal) }
+    }
+
+    fun setCalDavConflictPolicy(policy: CalDavConflictPolicy) {
+        viewModelScope.launch { calDav.setConflictPolicy(policy) }
     }
 
     fun background() {

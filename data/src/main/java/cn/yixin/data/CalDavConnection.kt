@@ -29,6 +29,7 @@ data class CalDavStatus(
     val lastSync: Long? = null,
     val issue: String? = null,
     val conflicts: List<CalDavConflict> = emptyList(),
+    val conflictPolicy: CalDavConflictPolicy = CalDavConflictPolicy.manual,
 )
 
 class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
@@ -46,15 +47,17 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
 
     suspend fun open() = mutex.withLock {
         if (loaded) return@withLock
+        val policy = withContext(Dispatchers.IO) { vault.loadPolicy() }
+        status.value = status.value.copy(conflictPolicy = policy)
         loaded = true
         try {
             active = withContext(Dispatchers.IO) { vault.load() }
-            active?.let { status.value = it.status() }
+            active?.let { status.value = it.status(policy) }
         } catch (error: CancellationException) {
             loaded = false
             throw error
         } catch (_: Exception) {
-            status.value = CalDavStatus(issue = "无法读取保存的 CalDAV 凭据，请重新连接。")
+            status.value = CalDavStatus(issue = "无法读取保存的 CalDAV 凭据，请重新连接。", conflictPolicy = policy)
         }
     }
 
@@ -75,7 +78,7 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
         withContext(Dispatchers.IO) { vault.save(connection) }
         active = connection
         connecting = null
-        status.value = connection.status().copy(busy = true)
+        status.value = connection.status(status.value.conflictPolicy).copy(busy = true)
         sync(connection, forceFull = true)
     }
 
@@ -88,7 +91,19 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
         withContext(Dispatchers.IO) { vault.clear() }
         active = null
         connecting = null
-        status.value = CalDavStatus(busy = true)
+        status.value = CalDavStatus(busy = true, conflictPolicy = status.value.conflictPolicy)
+    }
+
+    suspend fun setConflictPolicy(policy: CalDavConflictPolicy) = mutex.withLock {
+        if (status.value.conflictPolicy == policy) return@withLock
+        execute {
+            withContext(Dispatchers.IO) { vault.savePolicy(policy) }
+            status.value = status.value.copy(conflictPolicy = policy)
+            val session = active ?: return@execute
+            if (policy != CalDavConflictPolicy.manual && status.value.conflicts.isNotEmpty()) {
+                sync(session)
+            }
+        }
     }
 
     suspend fun refresh(manual: Boolean = false) = mutex.withLock {
@@ -105,6 +120,15 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
         sync(session)
     }
 
+    suspend fun resolveAll(useLocal: Boolean) = operation {
+        val session = active ?: return@operation
+        val pending = status.value.conflicts
+        if (pending.isEmpty()) return@operation
+        session.engine().resolveAll(pending, useLocal)
+        status.value = status.value.copy(conflicts = emptyList())
+        sync(session)
+    }
+
     private suspend fun sync(session: SavedConnection, forceFull: Boolean = false) {
         val result = session.engine().run(forceFull)
         retryDelay = 0
@@ -118,6 +142,7 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
 
     private fun SavedConnection.engine() = CalDavSync(
         repo, CalDavClient(credentials), collection, scopeFor(collection.url, credentials.username),
+        status.value.conflictPolicy,
     )
 
     private suspend fun operation(action: suspend () -> Unit) = mutex.withLock { execute(action) }
@@ -147,7 +172,12 @@ class CalDavConnection(context: Context, private val repo: RoomDeckRepository) {
 }
 
 private class SavedConnection(val credentials: CalDavCredentials, val collection: CalDavCollection) {
-    fun status() = CalDavStatus(collection, credentials.endpoint, credentials.username)
+    fun status(policy: CalDavConflictPolicy) = CalDavStatus(
+        collection = collection,
+        endpoint = credentials.endpoint,
+        username = credentials.username,
+        conflictPolicy = policy,
+    )
 }
 
 private fun scopeFor(collection: String, username: String): String =
@@ -180,6 +210,15 @@ private class CalDavVault(context: Context) {
     }
 
     fun clear() { check(prefs.edit().remove("connection").commit()) }
+
+    fun loadPolicy(): CalDavConflictPolicy =
+        prefs.getString("conflict_policy", null)
+            ?.let { name -> CalDavConflictPolicy.entries.firstOrNull { it.name == name } }
+            ?: CalDavConflictPolicy.manual
+
+    fun savePolicy(policy: CalDavConflictPolicy) {
+        check(prefs.edit().putString("conflict_policy", policy.name).commit())
+    }
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

@@ -72,6 +72,12 @@ class YixinFlowTest {
         await("查找待办列表")
         ui.onNodeWithText("查找待办列表").assertIsNotEnabled()
         ui.onNodeWithText("CalDAV 地址").assertIsDisplayed()
+        ui.onNodeWithText("手动处理").performScrollTo().performClick()
+        ui.onNode(hasText("以本机为最新") and hasAnyAncestor(isPopup())).performClick()
+        await("以本机为最新")
+        ui.onNodeWithText("以本机为最新").performScrollTo().performClick()
+        ui.onNode(hasText("手动处理") and hasAnyAncestor(isPopup())).performClick()
+        await("手动处理")
     }
 
     @Test fun movesATaskToTodayWithoutSelectingItOrChangingManualOrder() {

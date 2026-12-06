@@ -2,6 +2,8 @@ package cn.yixin.todo
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
@@ -29,6 +31,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.yixin.data.CalDavConflict
+import cn.yixin.data.CalDavConflictPolicy
 import cn.yixin.data.CalDavField
 import cn.yixin.data.ConflictKind
 import java.time.Instant
@@ -36,6 +39,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CalDavSettings(model: YixinViewModel) {
     val status by model.syncStatus.collectAsStateWithLifecycle()
@@ -106,8 +110,35 @@ internal fun CalDavSettings(model: YixinViewModel) {
                 Button(onClick = { selected?.let(model::connectCalDav) }, enabled = !status.busy) { Text("连接并同步") }
             }
         }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ChoiceField(
+                "冲突处理",
+                status.conflictPolicy,
+                CalDavConflictPolicy.entries,
+                CalDavConflictPolicy::label,
+                enabled = !status.busy,
+            ) { model.setCalDavConflictPolicy(it) }
+            Text(
+                when (status.conflictPolicy) {
+                    CalDavConflictPolicy.manual -> "两端修改同一字段或出现删改冲突时暂停该任务，由你选择以本机或服务端为最新内容再同步。"
+                    CalDavConflictPolicy.local -> "冲突字段及删改冲突自动以本机为最新内容并同步到服务端，互不冲突的字段仍自动合并。"
+                    CalDavConflictPolicy.server -> "冲突字段及删改冲突自动以服务端为最新内容并同步到本机，互不冲突的字段仍自动合并。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = LocalYixinColors.current.muted,
+            )
+        }
         if (status.conflicts.isNotEmpty()) {
-            Text("需要处理的同步冲突", style = MaterialTheme.typography.titleMedium)
+            Text("需要处理的同步冲突（${status.conflicts.size}）", style = MaterialTheme.typography.titleMedium)
+            if (status.conflicts.size > 1) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(onClick = { model.resolveAllCalDav(true) }, enabled = !status.busy) { Text("全部以本机同步") }
+                    OutlinedButton(onClick = { model.resolveAllCalDav(false) }, enabled = !status.busy) { Text("全部以服务端同步") }
+                }
+            }
             for (item in status.conflicts) {
                 OutlinedButton(onClick = { conflict = item }, enabled = !status.busy, modifier = Modifier.fillMaxWidth()) {
                     Text(item.title)
@@ -127,10 +158,10 @@ internal fun CalDavSettings(model: YixinViewModel) {
     )
     conflict?.takeIf { it in status.conflicts }?.let { item ->
         val text = when (item.kind) {
-            ConflictKind.fields -> "本机和服务端都修改了${item.differences.joinToString("、") { it.label }}。请选择要保留的一方。"
-            ConflictKind.removedRemotely -> "服务端删除了这件任务，但本机还有修改。保留本机会在服务端新建一件任务。"
-            ConflictKind.uncertainCompletion -> "上次写回中断，服务端可能已把重复任务推进到下一次。请选择保留服务端状态，或再次标记完成。"
-            ConflictKind.removedLocally -> "本机删除了这件任务，但服务端还有修改。保留本机会删除服务端任务。"
+            ConflictKind.fields -> "本机和服务端都修改了${item.differences.joinToString("、") { it.label }}。请选择作为最新内容的一方并同步，未冲突的字段仍会自动合并。"
+            ConflictKind.removedRemotely -> "服务端删除了这件任务，但本机还有修改。以本机为最新会在服务端新建该任务，以服务端为最新会删除本机任务。"
+            ConflictKind.uncertainCompletion -> "上次写回中断，服务端可能已把重复任务推进到下一次。请选择以服务端为最新，或以本机为最新再次标记完成并同步。"
+            ConflictKind.removedLocally -> "本机删除了这件任务，但服务端还有修改。以本机为最新会删除服务端任务，以服务端为最新会在本机恢复该任务。"
         }
         AlertDialog(
             onDismissRequest = { conflict = null }, title = { Text(item.title) },
@@ -151,8 +182,8 @@ internal fun CalDavSettings(model: YixinViewModel) {
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { conflict = null; model.resolveCalDav(item, true) }) { Text("保留本机") } },
-            dismissButton = { TextButton(onClick = { conflict = null; model.resolveCalDav(item, false) }) { Text("保留服务端") } },
+            confirmButton = { TextButton(onClick = { conflict = null; model.resolveCalDav(item, true) }) { Text("以本机为最新") } },
+            dismissButton = { TextButton(onClick = { conflict = null; model.resolveCalDav(item, false) }) { Text("以服务端为最新") } },
         )
     }
 }

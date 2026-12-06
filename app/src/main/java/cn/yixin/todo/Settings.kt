@@ -39,6 +39,7 @@ import java.time.LocalDate
 internal fun Settings(deck: DeckState, model: YixinViewModel) {
     val p = deck.preferences
     val c = LocalYixinColors.current
+    val sync by model.syncStatus.collectAsStateWithLifecycle()
     ScrollPage("设置", model::back) {
         SettingsGroup("选一种心情") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -77,7 +78,10 @@ internal fun Settings(deck: DeckState, model: YixinViewModel) {
             }
         }
         SettingsGroup("同步") {
-            SettingsLink("CalDAV 同步") { model.open(Screen.CalDav) }
+            SettingsLink(
+                "CalDAV 同步",
+                badge = sync.conflicts.size.takeIf { it > 0 }?.let { "$it 项冲突" },
+            ) { model.open(Screen.CalDav) }
         }
         SettingsGroup("本地数据") {
             SettingsLink("备份与迁移") { model.open(Screen.Backups) }
@@ -131,9 +135,17 @@ private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> 
 }
 
 @Composable
-private fun SettingsLink(label: String, onClick: () -> Unit) {
+private fun SettingsLink(label: String, badge: String? = null, onClick: () -> Unit) {
     TextButton(onClick, Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 4.dp)) {
         Text(label, Modifier.weight(1f))
+        if (badge != null) {
+            Text(
+                badge,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(end = 6.dp),
+            )
+        }
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
     }
 }

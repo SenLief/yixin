@@ -140,9 +140,6 @@ internal interface DeckDao {
     @Query("UPDATE caldav_tasks SET deleting = 1 WHERE taskId = :id")
     suspend fun markBindingDeleting(id: String)
 
-    @Query("DELETE FROM caldav_tasks WHERE taskId = :id AND deleting = 1")
-    suspend fun removeDeletingBinding(id: String)
-
     @Query("DELETE FROM manual_order WHERE taskId IN (:ids)")
     suspend fun removeOrder(ids: List<String>)
 

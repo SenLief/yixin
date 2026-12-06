@@ -136,6 +136,145 @@ class CalDavSyncTest {
         Unit
     }
 
+    @Test fun resolvesFieldAndDeleteConflictsWithLocalPolicyWhileMergingIndependentEdits() = runBlocking {
+        val name = "${UUID.randomUUID()}.db"
+        val server = TestDav()
+        try {
+            RoomDeckRepository(context, name) { "dataset" }.use { repo ->
+                repo.open()
+                val sync = server.engine(repo, policy = CalDavConflictPolicy.local)
+                server.replace("task-a", SyncFields("初始A", "初始备注", null, null))
+                server.replace("task-b", SyncFields("初始B", "", null, null))
+                server.replace("task-c", SyncFields("初始C", "", null, null))
+                sync.run()
+                val deck = checkNotNull(repo.state.value)
+                val idA = deck.tasks.single { it.title == "初始A" }.id
+                val idB = deck.tasks.single { it.title == "初始B" }.id
+                val idC = deck.tasks.single { it.title == "初始C" }.id
+
+                repo.change {
+                    it.edit(idA, checkNotNull(it.task(idA)).draft().copy(title = "本机A", dueDate = "2026-12-10"), at + 10)
+                        .edit(idB, checkNotNull(it.task(idB)).draft().copy(title = "本机保留B"), at + 10)
+                }
+                repo.deleteTask(idC)
+
+                server.replace("task-a", server.fields("task-a").copy(title = "远端A", note = "远端备注"))
+                server.resources.remove("task-b.ics")
+                server.replace("task-c", server.fields("task-c").copy(title = "远端更新C"))
+
+                val result = sync.run()
+                assertTrue(result.conflicts.isEmpty())
+                assertEquals("本机A", repo.state.value?.task(idA)?.title)
+                assertEquals("远端备注", repo.state.value?.task(idA)?.note)
+                assertEquals("2026-12-10", repo.state.value?.task(idA)?.dueDate)
+                assertEquals(SyncFields("本机A", "远端备注", "2026-12-10", null), server.fields("task-a"))
+
+                assertEquals("本机保留B", repo.state.value?.task(idB)?.title)
+                val newUidB = repo.syncSnapshot("scope").metadata.bindings.single { it.taskId == idB }.uid
+                assertEquals("本机保留B", server.fields(newUidB).title)
+
+                assertNull(repo.state.value?.task(idC))
+                assertTrue("task-c.ics" !in server.resources)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
+    @Test fun resolvesFieldAndDeleteConflictsWithServerPolicyWhileMergingIndependentEdits() = runBlocking {
+        val name = "${UUID.randomUUID()}.db"
+        val server = TestDav()
+        try {
+            RoomDeckRepository(context, name) { "dataset" }.use { repo ->
+                repo.open()
+                val sync = server.engine(repo, policy = CalDavConflictPolicy.server)
+                server.replace("task-a", SyncFields("初始A", "初始备注", null, null))
+                server.replace("task-b", SyncFields("初始B", "", null, null))
+                server.replace("task-c", SyncFields("初始C", "", null, null))
+                sync.run()
+                val deck = checkNotNull(repo.state.value)
+                val idA = deck.tasks.single { it.title == "初始A" }.id
+                val idB = deck.tasks.single { it.title == "初始B" }.id
+                val idC = deck.tasks.single { it.title == "初始C" }.id
+
+                repo.change {
+                    it.edit(idA, checkNotNull(it.task(idA)).draft().copy(title = "本机A", note = "本机备注"), at + 10)
+                        .edit(idB, checkNotNull(it.task(idB)).draft().copy(title = "本机改动B"), at + 10)
+                }
+                repo.deleteTask(idC)
+
+                server.replace("task-a", server.fields("task-a").copy(title = "远端A"))
+                server.resources.remove("task-b.ics")
+                server.replace("task-c", server.fields("task-c").copy(title = "远端恢复C"))
+
+                val result = sync.run()
+                assertTrue(result.conflicts.isEmpty())
+                assertEquals("远端A", repo.state.value?.task(idA)?.title)
+                assertEquals("本机备注", repo.state.value?.task(idA)?.note)
+                assertEquals(SyncFields("远端A", "本机备注", null, null), server.fields("task-a"))
+
+                assertNull(repo.state.value?.task(idB))
+                assertTrue("task-b.ics" !in server.resources)
+
+                assertEquals("远端恢复C", repo.state.value?.task(idC)?.title)
+                assertEquals("远端恢复C", server.fields("task-c").title)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
+    @Test fun batchResolvesMultipleManualConflictsAndSyncs() = runBlocking {
+        val name = "${UUID.randomUUID()}.db"
+        val server = TestDav()
+        try {
+            RoomDeckRepository(context, name) { "dataset" }.use { repo ->
+                repo.open()
+                val sync = server.engine(repo, policy = CalDavConflictPolicy.manual)
+                server.replace("batch-a", SyncFields("批量A", "旧备注", null, null))
+                server.replace("batch-b", SyncFields("批量B", "", null, null))
+                server.replace("batch-c", SyncFields("批量C", "", null, null))
+                sync.run()
+                val deck = checkNotNull(repo.state.value)
+                val idA = deck.tasks.single { it.title == "批量A" }.id
+                val idB = deck.tasks.single { it.title == "批量B" }.id
+                val idC = deck.tasks.single { it.title == "批量C" }.id
+
+                repo.change {
+                    it.edit(idA, checkNotNull(it.task(idA)).draft().copy(title = "本机批量A"), at + 10)
+                        .edit(idB, checkNotNull(it.task(idB)).draft().copy(title = "本机批量B"), at + 10)
+                }
+                server.replace("batch-a", server.fields("batch-a").copy(title = "远端批量A", note = "远端新备注"))
+                server.resources.remove("batch-b.ics")
+
+                val firstConflicts = sync.run().conflicts
+                assertEquals(2, firstConflicts.size)
+                sync.resolveAll(firstConflicts, useLocal = true)
+                assertTrue(sync.run().conflicts.isEmpty())
+                assertEquals(SyncFields("本机批量A", "远端新备注", null, null), server.fields("batch-a"))
+                val recreatedUid = repo.syncSnapshot("scope").metadata.bindings.single { it.taskId == idB }.uid
+                assertEquals("本机批量B", server.fields(recreatedUid).title)
+
+                repo.change { it.edit(idA, checkNotNull(it.task(idA)).draft().copy(title = "再次本机A"), at + 20) }
+                repo.deleteTask(idC)
+                server.replace("batch-a", server.fields("batch-a").copy(title = "再次远端A"))
+                server.replace("batch-c", server.fields("batch-c").copy(title = "远端保留C"))
+
+                val secondConflicts = sync.run().conflicts
+                assertEquals(2, secondConflicts.size)
+                sync.resolveAll(secondConflicts, useLocal = false)
+                assertTrue(sync.run().conflicts.isEmpty())
+                assertEquals("再次远端A", repo.state.value?.task(idA)?.title)
+                assertEquals("远端保留C", repo.state.value?.task(idC)?.title)
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
     @Test fun keepsCursorAcrossRestartAndWritesChangesWithAnEmptyDelta() = runBlocking {
         val name = "${UUID.randomUUID()}.db"
         val server = TestDav(supportsDelta = true)
@@ -151,7 +290,7 @@ class CalDavSyncTest {
             val database = Room.databaseBuilder(context, YixinDatabase::class.java, name)
                 .setQueryCallback(Dispatchers.Unconfined, object : RoomDatabase.QueryCallback {
                     override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
-                        statements.add(sqlQuery)
+                        if ("room_table_modification_log" !in sqlQuery) statements.add(sqlQuery)
                     }
                 })
                 .build()
@@ -226,10 +365,13 @@ class CalDavSyncTest {
                 repo.deleteTask("new")
                 assertTrue(repo.syncSnapshot("scope").metadata === deleting)
                 assertTrue(statements.single().contains("FROM caldav_tasks"))
+                statements.clear()
                 sync.run()
                 assertTrue("new.ics" !in server.resources)
                 val beforeFullCheck = repo.syncSnapshot("scope").metadata
                 assertTrue(beforeFullCheck.bindings.none { it.taskId == "new" })
+                assertTrue("Expected warm cache across delete sync: $statements",
+                    statements.none { "FROM caldav_tasks" in it || "FROM caldav_cursors" in it })
 
                 statements.clear()
                 val checkedAt = at + 60_000
@@ -308,7 +450,11 @@ class CalDavSyncTest {
             resources["$uid.ics"] = etag() to CalendarTodo.create(uid, fields, at, at)
         }
 
-        fun engine(repo: RoomDeckRepository, now: Long = at): CalDavSync {
+        fun engine(
+            repo: RoomDeckRepository,
+            now: Long = at,
+            policy: CalDavConflictPolicy = CalDavConflictPolicy.manual,
+        ): CalDavSync {
             val http = OkHttpClient.Builder().addInterceptor { chain ->
                 val request = chain.request()
                 val path = request.url.pathSegments.last()
@@ -369,7 +515,7 @@ class CalDavSyncTest {
                 response.code(code).body(body.toResponseBody()).build()
             }.build()
             val client = CalDavClient(CalDavClient.credentials(list.url, "tester", "secret"), http)
-            return CalDavSync(repo, client, list, "scope") { now }
+            return CalDavSync(repo, client, list, "scope", policy) { now }
         }
 
         private fun report(query: String, previous: Map<String, String>, token: String?) = buildString {
